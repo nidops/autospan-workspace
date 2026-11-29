@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from aworkspace import cli
+from aworkspace import catalog, cli, plugins
 
 
 @pytest.mark.parametrize(
@@ -68,6 +68,112 @@ def test_cli_forwards_bench_config_in_editable_mode(tmp_path, monkeypatch):
     )
     cli.main(["test", "--config", "bench.local.yaml", "--", "--hardware", "-k", "gatt"])
     assert calls == [((tmp_path, [], ["--hardware", "-k", "gatt"]), {"config": "bench.local.yaml"})]
+
+
+@pytest.mark.parametrize("command", ["test", "console"])
+def test_cli_rejects_empty_explicit_bench(tmp_path, monkeypatch, capsys, command):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    monkeypatch.setattr(cli.engine, "run_tests", lambda *a, **kw: pytest.fail("dispatched tests"))
+    monkeypatch.setattr(
+        cli.engine, "run_command", lambda *a, **kw: pytest.fail("dispatched console")
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main([command, "--config", "", "--", "--hardware"])
+    assert exc.value.code == 1
+    assert "Invalid bench configuration path" in capsys.readouterr().err
+
+
+def test_cli_can_bind_a_bench_to_the_editable_workspace(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    calls = []
+    monkeypatch.setattr(cli.engine, "run_tests", lambda *a, **kw: calls.append(kw["config"]))
+    monkeypatch.setattr(
+        cli.engine, "run_command", lambda root, args: calls.append(args[args.index("--config") + 1])
+    )
+
+    cli.main(["select", "--config", "saved bench.local.yaml"])
+    cli.main(["test", "--", "--hardware", "--collect-only"])
+    cli.main(["console", "--config", "override.local.yaml"])
+    cli.main(["console"])
+    saved = str(tmp_path / "saved bench.local.yaml")
+    assert calls == [saved, "override.local.yaml", saved]
+
+    cli.main(["deselect"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["console"])
+    assert exc.value.code == 1
+    assert "No plugin selected: pass --config PATH" in capsys.readouterr().err
+
+
+def test_bound_plugin_bench_keeps_the_same_file_when_other_paths_appear(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    (tmp_path / "repos.local.yaml").write_text(
+        "schema: 1\nrepositories:\n"
+        "  demo:\n"
+        "    plugin: true\n"
+        "    url: /tmp/demo\n"
+        "    revision: main\n"
+        "    path: nested/demo\n"
+    )
+    checkout = tmp_path / "repos/nested/demo"
+    future_bench = checkout / "future.local.yaml"
+    cli.main(["select", "--plugin", "demo", "--config", str(future_bench.relative_to(tmp_path))])
+    assert plugins.selected_config(tmp_path, "demo") == str(future_bench)
+
+    checkout.mkdir(parents=True)
+    bench = checkout / "bench.local.yaml"
+    bench.write_text("checkout bench\n")
+
+    cli.main(["select", "--plugin", "demo", "--config", bench.name])
+    binding = plugins.selected_config(tmp_path, "demo")
+    assert binding == str(bench)
+    (tmp_path / bench.name).write_text("workspace bench\n")
+    cli.main(["select", "--plugin", "demo"])
+    assert plugins.selected_config(tmp_path, "demo") == binding
+
+    assert plugins.config_path(tmp_path, checkout, {}, {}, bench.name) == tmp_path / bench.name
+    cli.main(["select", "--config", bench.name])
+    assert plugins.selected_config(tmp_path, "demo") == str(tmp_path / bench.name)
+
+    bench.unlink()
+    with pytest.raises(catalog.WorkspaceError, match="Bench configuration missing"):
+        plugins.config_path(tmp_path, checkout, {}, {}, binding)
+
+    cli.main(["select", "--config", bench.name])
+    assert plugins.selected_config(tmp_path, "demo") == str(tmp_path / bench.name)
+
+
+def test_plugin_reselection_recovers_from_invalid_bench_binding(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    (tmp_path / "repos.local.yaml").write_text(
+        "schema: 1\nrepositories:\n  demo: {plugin: true, url: /tmp/demo, revision: main}\n"
+    )
+    cli.main(["select", "--plugin", "demo", "--config", "bench.local.yaml"])
+    state = tmp_path / ".generated/active-plugin.json"
+    selection = json.loads(state.read_text())
+    selection["config"] = 42
+    state.write_text(json.dumps(selection))
+
+    cli.main(["select", "--plugin", "demo"])
+    assert plugins.selected_config(tmp_path, "demo") is None
+
+
+def test_config_only_select_rejects_a_removed_plugin(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    catalog_file = tmp_path / "repos.local.yaml"
+    catalog_text = (
+        "schema: 1\nrepositories:\n  demo: {plugin: true, url: /tmp/demo, revision: main}\n"
+    )
+    catalog_file.write_text(catalog_text)
+    cli.main(["select", "--plugin", "demo", "--config", "bench.local.yaml"])
+    state = tmp_path / ".generated/active-plugin.json"
+    before = state.read_bytes()
+
+    catalog_file.write_text(catalog_text.replace("demo:", "other:"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["select", "--config", "other.local.yaml"])
+    assert exc.value.code == 1
+    assert state.read_bytes() == before
 
 
 @pytest.mark.skipif(
@@ -165,7 +271,7 @@ def test_make_hardware_keeps_filter_and_bench_arguments_intact(tmp_path, target)
                     "no:html",
                     "-p",
                     "pytest_html.plugin",
-                    "--html=artifacts/report.html",
+                    "--html=auto",
                     "--self-contained-html",
                 ]
             ),

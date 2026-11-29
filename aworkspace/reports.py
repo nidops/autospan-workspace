@@ -54,6 +54,27 @@ def mark_incomplete(report: Path, reason: str) -> None:
     _write_atomic(report, document)
 
 
+def link_run_files(report: Path, directory: Path) -> None:
+    """Keep the run record, log and pytest collection diagnostics within reach of the report."""
+    links = []
+    for pattern, label in (
+        ("run.json", "Run record"),
+        ("run.log", "Run log"),
+        ("collection/*/manifest.json", "Collection manifest"),
+        ("collection/*/events.jsonl", "Collection events"),
+        ("collection/*/pytest.ini", "Collection configuration"),
+        ("evidence/*/pytest.ini", "Test configuration"),
+    ):
+        for path in sorted(directory.glob(pattern)):
+            if path.is_file():
+                href = quote(path.relative_to(directory).as_posix())
+                links.append(f'<a href="{href}">{label}</a>')
+    document = report.read_text(encoding="utf-8")
+    if "<body>" in document and links:
+        navigation = '<nav aria-label="Run files">' + " · ".join(links) + "</nav>"
+        _write_atomic(report, document.replace("<body>", "<body>\n" + navigation, 1))
+
+
 def _write_atomic(report: Path, document: str) -> None:
     with tempfile.NamedTemporaryFile(
         mode="w", dir=report.parent, encoding="utf-8", prefix=".html-", delete=False

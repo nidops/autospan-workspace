@@ -43,20 +43,20 @@ Workspace has two source workflows:
 | Operation | Selected plugin | Global editable selection |
 | --- | --- | --- |
 | Selection | `select --plugin NAME`, optionally with a profile | `deselect`, then Kconfig component and extra selection |
-| `bootstrap` / `sync` | Fetch and resolve catalog revisions, then prepare pinned worktrees and an environment | Fetch and resolve all selected revisions, then update clean ordinary checkouts and prepare an environment |
-| `install` | Reuse existing pinned worktrees without fetching | Use current ordinary checkout HEADs and local edits without fetching |
-| `doctor` | Verify pinned sources, selection and environment | Verify selection, checkout HEADs, package metadata and environment; local source edits are allowed |
+| `bootstrap` / `sync` | Resolve configured revisions, clone missing repositories and verify existing clean checkouts, then prepare an environment | Resolve catalog revisions, update clean checkouts and prepare an environment |
+| `install` | Verify clean checkouts and install from their recorded commits | Install from current checkout HEADs and local edits without fetching |
+| `doctor` | Verify checkout origin, HEAD, cleanliness, selection and environment | Verify selection, checkout HEADs, package metadata and environment (local edits allowed) |
 
-Ordinary developer checkouts live at `repos/<component>/`. Plugin preparation
-creates separate pinned worktrees at
-`repos/.isolated/<plugin>/<component>/<commit>/`; it leaves existing developer
-checkouts in place. Uncommitted changes in the ordinary checkout do not appear
-in the pinned environment. Pinned worktrees must remain clean.
+Both modes use the same checkout at `repos/<component>/`. Plugin commands
+validate source commits before dispatch. Workspace builds regular and nested scenario
+packages as wheels from temporary clones of those local revisions. Each environment
+retains its project wheels. Use Git to move existing checkouts to
+new revisions before preparing the plugin again. Use separate workspaces when
+plugins need different commits of a shared source simultaneously.
 
-The editable workflow uses the ordinary checkouts directly. Its Kconfig menu
-selects components and extras; generated symbols use `COMP_<NAME>` and
-`FEAT_<NAME>_<FEATURE>`. See [editable development](ADVANCED_DEVELOPMENT.md) when
-working on local package sources.
+The editable workflow uses Kconfig to select components and extras. Generated
+symbols use `COMP_<NAME>` and `FEAT_<NAME>_<FEATURE>`. See
+[editable development](ADVANCED_DEVELOPMENT.md) for local source changes.
 
 Deselection leaves source checkouts and environments on disk. A directory's
 presence does not mean that its package is active.
@@ -75,10 +75,10 @@ installation and checks succeed. Plugin state lives in
 `.generated/state.json`. Operating-system file locks prevent concurrent workspace
 mutations and are released when the process exits.
 
-A failed preparation leaves the previous environment selected. Fetched objects
-and newly created worktrees may remain on disk. In editable mode, source changes
-are not rolled back, so the previous environment can still see changes to those
-ordinary checkouts.
+A failed preparation preserves the previous environment and state. Fetched
+objects and new clones may remain on disk. A plugin run still requires checkouts
+that match the saved state. An editable environment can see later changes in
+its source checkout.
 
 ## Using and checking the environment
 

@@ -80,7 +80,7 @@ def test_plugin_freeze_emits_schema_valid_catalog(
     projects = [{"name": "library"}, {"name": "autospan-ble"}]
     monkeypatch.setattr(engine, "operation_lock", lambda root: nullcontext())
     monkeypatch.setattr(
-        plugins, "_current", lambda root, name: ("autospan-ble", projects, state, {})
+        plugins, "_current", lambda root, name: ("autospan-ble", projects, state, {}, {})
     )
     monkeypatch.setattr(plugins, "doctor", lambda root, name: True)
     monkeypatch.setattr(engine, "run", lambda *args, **kwargs: "package==1.0")

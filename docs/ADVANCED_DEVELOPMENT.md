@@ -1,7 +1,7 @@
 # Advanced editable development
 
-The normal Workspace workflow uses pinned committed Git sources. Use the
-optional ordinary-clone/Kconfig mode when actively editing local package sources.
+Plugin runs require clean checkouts at prepared commits. Use the Kconfig
+workflow when actively editing packages in those same checkout directories.
 
 ```sh
 make deselect
@@ -27,8 +27,7 @@ metadata or checkout revisions.
 Avoid `sync` during active development: it moves clean checkouts to configured
 revisions and refuses dirty ones.
 
-Return to pinned execution with
-`make select PLUGIN=NAME PROFILE=NAME` and `make bootstrap`.
-
-This workflow is deliberately independent of saved pinned plugin profiles.
-Do not edit generated `.isolated` worktrees.
+To return to plugin execution, use Git to put the checkouts at the configured
+commits with a clean working tree. Then run `make select PLUGIN=NAME PROFILE=NAME`
+and `make bootstrap`. If you need bench runs alongside active edits, use a
+separate workspace for the bench.

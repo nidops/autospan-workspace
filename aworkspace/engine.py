@@ -12,10 +12,13 @@ import sys
 import tempfile
 import tomllib
 import venv
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext, suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from . import catalog, reports
 
@@ -63,16 +66,25 @@ def write_if_changed(dest: Path, text: str) -> None:
 
 def atomic_json(path: Path, document: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w", dir=path.parent, encoding="utf8", prefix=".state-", suffix=".tmp", delete=False
-    ) as f:
-        tmp = Path(f.name)
-        json.dump(document, f, indent=2, sort_keys=True)
-        f.write("\n")
+    temporary = None
     try:
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            dir=path.parent,
+            encoding="utf8",
+            prefix=".state-",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            json.dump(document, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        reports.publish(temporary, path)
+    except BaseException:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+        raise
 
 
 def selection_text(projects: list[dict[str, Any]]) -> str:
@@ -369,6 +381,8 @@ def env_fingerprint(
         "test_reporter": TEST_HTML_VERSION,
         "requirements_tools": hashlib.sha256((root / TOOLS_REQUIREMENTS).read_bytes()).hexdigest(),
     }
+    if checkouts is not None:
+        payload["build_source"] = "pinned-wheels"
     if extra_packages:
         payload["scenario_packages"] = [
             {
@@ -383,6 +397,45 @@ def env_fingerprint(
             for package in extra_packages
         ]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:20]
+
+
+def _pinned_wheels(
+    root: Path,
+    env: Path,
+    checkouts: dict[str, Path],
+    heads: dict[str, str],
+    packages: list[Path],
+) -> list[str]:
+    """Build wheels from the recorded Git trees without writing to the developer checkouts."""
+    if not packages:
+        return []
+    wheels = env / "wheels"
+    wheels.mkdir()
+    repos = root / "repos"
+    with tempfile.TemporaryDirectory(prefix="workspace-build-") as temporary:
+        sources = Path(temporary)
+        for name, checkout in checkouts.items():
+            clone = sources / checkout.relative_to(repos)
+            git(root, "clone", "--no-checkout", "--no-hardlinks", "--", str(checkout), str(clone))
+            git(clone, "checkout", "--detach", heads[name])
+            if (clone / ".gitmodules").is_file():
+                git(clone, "submodule", "update", "--init", "--recursive")
+        paths = [str(sources / package.relative_to(repos)) for package in packages]
+        run(
+            [
+                str(python_path(env)),
+                "-I",
+                "-m",
+                "pip",
+                "wheel",
+                "--no-deps",
+                "-w",
+                str(wheels),
+                *paths,
+            ],
+            cwd=sources,
+        )
+    return [str(wheel) for wheel in sorted(wheels.glob("*.whl"))]
 
 
 def environment(
@@ -435,17 +488,27 @@ def environment(
             TEST_PYTEST_VERSION,
             TEST_HTML_VERSION,
         ]
+
+        packages = []
         for project in projects:
             if not project["python"]:
                 continue
             dest = (checkouts or {}).get(project["name"], checkout_path(root, project))
             check_package_metadata(dest, project)
             suffix = "[" + ",".join(project["extras"]) + "]" if project["extras"] else ""
-            if flags.get("AUTOSPAN_EDITABLE", True):
-                command.append("-e")
-            command.append(str(dest) + suffix)
-        for package in extra_packages or []:
-            command.append(str(package))
+            if checkouts is None:
+                if flags.get("AUTOSPAN_EDITABLE", True):
+                    command.append("-e")
+                command.append(str(dest) + suffix)
+            else:
+                packages.append(dest)
+                if suffix:
+                    command.append(project["python"]["distribution"] + suffix)
+        if checkouts is None:
+            command.extend(str(package) for package in extra_packages or [])
+        else:
+            packages.extend(extra_packages or [])
+            command.extend(_pinned_wheels(root, env_dir, checkouts, heads, packages))
         run(command, cwd=root)
         check_installed(env_dir, wanted)
         (env_dir / ".ready").write_text(key, encoding="ascii")
@@ -680,9 +743,11 @@ def run_tests(
     *,
     config: str | None = None,
 ) -> None:
-    env_dir = active_environment(root)
+    state = _active_state(root)
+    env_dir = Path(state["env"])
     extra = options or []
     process_env = execution_environment(env_dir)
+    run_info = {"project": "workspace", "mode": "editable", "source_revisions": state["heads"]}
     if config is not None:
         bench = Path(config)
         if not bench.is_absolute():
@@ -703,6 +768,8 @@ def run_tests(
             ],
             cwd=root,
             env=process_env,
+            workspace_root=root,
+            run_info=run_info,
         )
         return
     _, _, projects = load_selection(root)
@@ -711,6 +778,8 @@ def run_tests(
             [str(python_path(env_dir)), "-m", "pytest", "--import-mode=importlib", *custom, *extra],
             cwd=root,
             env=process_env,
+            workspace_root=root,
+            run_info=run_info,
         )
         return
     suites = [p for p in projects if p["tests"]]
@@ -724,46 +793,212 @@ def run_tests(
             [str(python_path(env_dir)), "-m", "pytest", *project["tests"], *extra],
             cwd=checkout_path(root, project),
             env=process_env,
+            workspace_root=root,
+            run_info={**run_info, "project": project["name"]},
         )
 
 
-def run_hosted_tests(args: list[str], *, cwd: Path, env: dict[str, str]) -> None:
+def run_hosted_tests(
+    args: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    workspace_root: Path | None = None,
+    run_info: dict[str, Any] | None = None,
+) -> None:
     """Finish the HTML report after AutoSpan closes its evidence, even on failure."""
-    _run_test_report(args, cwd=cwd, env=env, hosted=True)
+    _run_test_report(
+        args, cwd=cwd, env=env, hosted=True, workspace_root=workspace_root, run_info=run_info
+    )
 
 
-def run_pytest(args: list[str], *, cwd: Path, env: dict[str, str]) -> None:
+def run_pytest(
+    args: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    workspace_root: Path | None = None,
+    run_info: dict[str, Any] | None = None,
+) -> None:
     """Stage plain pytest reports with the same failure and collection guarantees."""
-    _run_test_report(args, cwd=cwd, env=env, hosted=False)
+    _run_test_report(
+        args, cwd=cwd, env=env, hosted=False, workspace_root=workspace_root, run_info=run_info
+    )
 
 
-def _run_test_report(args: list[str], *, cwd: Path, env: dict[str, str], hosted: bool) -> None:
-    options = args[args.index("--") + 1 :] if hosted else args
-    destination = None
-    for index, value in enumerate(options):
-        if value.startswith("--html="):
-            destination = value.partition("=")[2]
-        elif value == "--html" and index + 1 < len(options):
-            destination = options[index + 1]
-    if any(value in options for value in ("--collect-only", "--collectonly", "--co")):
-        # pytest-html writes even during collection. Its final empty option
-        # disables output while leaving the plugin's other options recognized.
-        # Also override project addopts/PYTEST_ADDOPTS when no explicit path was
-        # supplied. Every prepared workspace test environment includes pytest-html.
+def _option_value(options: list[str], name: str) -> str | None:
+    result = None
+    for index, argument in enumerate(options):
+        if argument.startswith(name + "="):
+            result = argument.partition("=")[2]
+        elif argument == name and index + 1 < len(options):
+            result = options[index + 1]
+    return result
+
+
+@dataclass
+class _TestCommand:
+    host: list[str]
+    options: list[str]
+    positional: list[str]
+
+    @classmethod
+    def parse(cls, args: list[str], hosted: bool) -> _TestCommand:
+        # AutoSpan and pytest each support their own option terminator.
+        start = args.index("--") + 1 if hosted else 0
+        end = args.index("--", start) if "--" in args[start:] else len(args)
+        return cls(args[:start], args[start:end], args[end:])
+
+    def arguments(self, *options: str, evidence: Path | None = None) -> list[str]:
+        host = self.host
+        if host and evidence is not None:
+            host = [*host[:-1], "--evidence-dir", str(evidence), "--"]
+        return [*host, *self.options, *options, *self.positional]
+
+    @property
+    def collect_only(self) -> bool:
+        return any(flag in self.options for flag in ("--collect-only", "--collectonly", "--co"))
+
+    @property
+    def hardware(self) -> bool:
+        return bool(self.host) and "--hardware" in self.options
+
+    def collection(self, evidence: Path) -> list[str]:
+        # Disable HTML output even when pytest-html is enabled by project addopts.
+        flags = [] if self.collect_only else ["--collect-only"]
+        return self.arguments(
+            *flags, "-p", "no:html", "-p", "pytest_html.plugin", "--html=", evidence=evidence
+        )
+
+
+def _run_test_report(
+    args: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    hosted: bool,
+    workspace_root: Path | None,
+    run_info: dict[str, Any] | None,
+) -> None:
+    command = _TestCommand.parse(args, hosted)
+    destination = _option_value(command.options, "--html")
+    artifacts = (workspace_root or cwd).absolute() / "artifacts"
+    if command.collect_only or (command.hardware and not destination):
         print("Collecting selected scenarios (no hardware acquisition)", flush=True)
-        # Avoid rewriting stdlib html and prevent a second registration through
-        # pytest-html's short entry-point name when plugin autoload is enabled.
-        run([*args, "-p", "no:html", "-p", "pytest_html.plugin", "--html="], cwd=cwd, env=env)
+        run(command.collection(artifacts / "collections"), cwd=cwd, env=env)
         print("Collection completed; existing report preserved", flush=True)
-        return
+        if command.collect_only:
+            return
     if not destination:
-        run(args, cwd=cwd, env=env)
+        run(command.arguments(evidence=artifacts / "evidence"), cwd=cwd, env=env)
         return
-    output = Path(os.path.expandvars(destination)).expanduser()
-    if not output.is_absolute():
-        output = cwd / output
+    if destination == "auto":
+        if workspace_root is None:
+            raise catalog.WorkspaceError("REPORT=auto requires a workspace root")
+        config = _option_value(command.host, "--config")
+        context = _record_test_run(
+            workspace_root, run_info or {}, config=cwd / config if config else None
+        )
+    else:
+        context = nullcontext((None, {}))
+    with context as (directory, metadata):
+        output = (
+            directory / "report.html"
+            if directory
+            else cwd.absolute() / Path(os.path.expandvars(destination)).expanduser()
+        )
+        with _run_log(directory / "run.log" if directory else None, metadata) as log:
+            _write_test_report(
+                command,
+                output,
+                cwd=cwd,
+                env=env,
+                artifacts=artifacts,
+                run_dir=directory,
+                log=log,
+                metadata=metadata,
+            )
+
+
+@contextmanager
+def _record_test_run(
+    root: Path, info: dict[str, Any], *, config: Path | None
+) -> Iterator[tuple[Path, dict[str, Any]]]:
+    project = info.get("project", "workspace")
+    label = re.sub(r"[^a-z0-9._-]+", "-", project.lower()).strip(".-")[:48] or "workspace"
+    started = datetime.now(UTC)
+    base = root.resolve() / "artifacts" / "runs"
+    directory = base / f"{started:%Y%m%dT%H%M%S%fZ}-{label}-{uuid4().hex[:12]}"
+    directory.mkdir(parents=True)
+    metadata = {
+        "schema": 1,
+        "project": project,
+        "mode": info.get("mode", "pinned"),
+        "profile": info.get("profile"),
+        "source_revisions": info.get("source_revisions", {}),
+        "started_at": started.isoformat(),
+        "status": "running",
+        "report": "report.html",
+        "log": "run.log",
+    }
+    failure = None
     try:
-        output.unlink(missing_ok=True)
+        if config is not None:
+            with config.open("rb") as handle:
+                metadata["config_sha256"] = hashlib.file_digest(handle, "sha256").hexdigest()
+        atomic_json(directory / "run.json", metadata)
+        print(f"Workspace run: {directory.as_uri()}", flush=True)
+        yield directory, metadata
+    except BaseException as exc:
+        failure = exc
+        metadata["status"] = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
+        metadata["error_type"] = type(exc).__name__
+        if isinstance(exc, subprocess.CalledProcessError):
+            metadata["exit_code"] = exc.returncode
+        raise
+    else:
+        metadata["status"] = "collected" if metadata.get("collection_only") else "passed"
+        metadata["exit_code"] = 0
+    finally:
+        try:
+            metadata["finished_at"] = datetime.now(UTC).isoformat()
+            metadata["report_available"] = (directory / metadata["report"]).is_file()
+            metadata["log_available"] = (directory / metadata["log"]).is_file()
+            atomic_json(directory / "run.json", metadata)
+            if metadata.get("collection_only"):
+                collections = base.parent / "collections"
+                collections.mkdir(exist_ok=True)
+                destination = collections / directory.name
+                directory.rename(destination)
+                print(f"Collection evidence: {destination.as_uri()}", flush=True)
+            else:
+                latest = base / f".{directory.name}.tmp"
+                try:
+                    latest.write_text(directory.name + "\n", encoding="utf-8")
+                    reports.publish(latest, base / "latest.txt")
+                finally:
+                    latest.unlink(missing_ok=True)
+        except OSError as exc:
+            message = f"Cannot finalize workspace run record {directory}: {exc}"
+            if failure is None:
+                raise catalog.WorkspaceError(message) from exc
+            print(message, file=sys.stderr, flush=True)
+
+
+def _write_test_report(
+    command: _TestCommand,
+    output: Path,
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    artifacts: Path,
+    run_dir: Path | None,
+    log: Callable[[str], None],
+    metadata: dict[str, Any],
+) -> None:
+    try:
+        if output.is_dir():
+            raise IsADirectoryError(output)
         output.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise catalog.WorkspaceError(
@@ -775,24 +1010,41 @@ def _run_test_report(args: list[str], *, cwd: Path, env: dict[str, str], hosted:
         dir=output.parent, prefix=".report-", suffix=".html", delete=False
     ) as handle:
         pending_report = Path(handle.name)
+    collection_marker = pending_report.with_suffix(".collection")
     failure = None
-    reporting_error = None
     evidence = None
     try:
         try:
-            command = args
-            if hosted:
-                parent = cwd / "artifacts" / "evidence"
-                parent.mkdir(parents=True, exist_ok=True)
-                evidence = Path(tempfile.mkdtemp(prefix="report-", dir=parent))
-                separator = args.index("--")
-                command = [
-                    *args[:separator],
-                    "--evidence-dir",
-                    str(evidence),
-                    *args[separator:],
-                ]
-            command = [*command, f"--html={pending_report}"]
+            if command.host:
+                if run_dir is None:
+                    parent = artifacts / "evidence"
+                    parent.mkdir(parents=True, exist_ok=True)
+                    evidence = Path(tempfile.mkdtemp(prefix="report-", dir=parent))
+                else:
+                    evidence = run_dir / "evidence"
+                    evidence.mkdir()
+                if command.hardware:
+                    print("Collecting before hardware execution", flush=True)
+                    collection = (run_dir or evidence) / "collection"
+                    try:
+                        _run_report_child(
+                            command.collection(collection),
+                            cwd=cwd,
+                            env=env,
+                            hidden=str(pending_report),
+                            log=log,
+                        )
+                    except (subprocess.CalledProcessError, OSError, KeyboardInterrupt):
+                        metadata["failed_phase"] = "collection"
+                        raise
+            support = str(Path(__file__).parent / "pytest_support")
+            env = {
+                **env,
+                "PYTHONPATH": os.pathsep.join(filter(None, (support, env.get("PYTHONPATH")))),
+                "AUTOSPAN_WORKSPACE_COLLECTION_MARKER": str(collection_marker),
+                "AUTOSPAN_WORKSPACE_REPORT_TITLE": metadata.get("project", output.name),
+            }
+            options = ["-p", "autospan_workspace_report", f"--html={pending_report}"]
             # Report-path filtering uses a pipe, so pytest cannot detect the
             # operator's terminal. Restore its usual colors for interactive
             # runs without overriding an explicit color preference.
@@ -800,55 +1052,93 @@ def _run_test_report(args: list[str], *, cwd: Path, env: dict[str, str], hosted:
                 sys.stdout.isatty()
                 and "NO_COLOR" not in env
                 and env.get("PY_COLORS") != "0"
-                and not any(value == "--color" or value.startswith("--color=") for value in options)
+                and not any(
+                    value == "--color" or value.startswith("--color=") for value in command.options
+                )
             ):
-                command.append("--color=yes")
+                options.append("--color=yes")
             print("Running selected scenarios", flush=True)
-            _run_report_child(command, cwd=cwd, env=env, hidden=str(pending_report))
+            _run_report_child(
+                command.arguments(*options, evidence=evidence),
+                cwd=cwd,
+                env=env,
+                hidden=str(pending_report),
+                log=log,
+            )
         except (subprocess.CalledProcessError, OSError, KeyboardInterrupt) as exc:
             failure = exc
-        print("Finalizing report and evidence", flush=True)
-        try:
-            if hosted:
-                manifests = list(evidence.glob("*/manifest.json")) if evidence is not None else []
-                if len(manifests) != 1:
-                    raise ValueError("Expected one finalized AutoSpan evidence manifest")
-                reports.enrich(pending_report, manifests[0].parent)
-            elif not pending_report.read_text(encoding="utf-8").strip():
-                raise ValueError("pytest did not produce an HTML report")
-        except Exception as exc:
-            reporting_error = exc
-            reason = _report_message(
-                str(exc) + (f"; test command failed: {failure}" if failure is not None else ""),
-                pending_report,
-            )
-            print(f"HTML evidence report incomplete: {reason}", file=sys.stderr)
-            try:
-                reports.mark_incomplete(pending_report, reason)
-            except Exception as diagnostic:
-                print(f"Cannot mark incomplete HTML report: {diagnostic}", file=sys.stderr)
-        try:
-            reports.publish(pending_report, output)
-        except OSError as exc:
-            reporting_error = exc
-            print(
-                f"Cannot publish HTML report {output}: {exc}; retained {pending_report}",
-                file=sys.stderr,
-            )
-        else:
-            print(f"Final HTML report: {output.resolve().as_uri()}", flush=True)
-        if failure is not None:
-            raise failure
-        if reporting_error is not None:
-            raise catalog.WorkspaceError(
-                _report_message(
-                    f"HTML evidence report incomplete: {reporting_error}", pending_report
-                )
-            ) from reporting_error
+        if collection_marker.is_file():
+            metadata["collection_only"] = True
+            pending_report.unlink(missing_ok=True)
+            if failure is not None:
+                raise failure
+            print("Collection completed; existing report preserved", flush=True)
+            return
+        _finish_report(
+            pending_report,
+            output,
+            evidence,
+            failure,
+            run_dir=run_dir,
+            collection_failed=metadata.get("failed_phase") == "collection",
+        )
     finally:
-        # Keep an unpublished report for diagnostics instead of deleting it.
+        collection_marker.unlink(missing_ok=True)
+        # Keep an unpublished report available for diagnostics.
         if pending_report.exists():
             print(f"Unpublished HTML diagnostics: {pending_report}", file=sys.stderr)
+
+
+def _finish_report(
+    pending_report: Path,
+    output: Path,
+    evidence: Path | None,
+    failure: BaseException | None,
+    *,
+    run_dir: Path | None,
+    collection_failed: bool,
+) -> None:
+    reporting_error = None
+    print("Finalizing report and evidence", flush=True)
+    try:
+        if collection_failed:
+            raise ValueError("Hardware collection failed before test execution")
+        if evidence is not None:
+            manifests = list(evidence.glob("*/manifest.json"))
+            if len(manifests) != 1:
+                raise ValueError("Expected one finalized AutoSpan evidence manifest")
+            reports.enrich(pending_report, manifests[0].parent)
+        elif not pending_report.read_text(encoding="utf-8").strip():
+            raise ValueError("pytest did not produce an HTML report")
+    except Exception as exc:
+        reporting_error = exc
+        reason = _report_message(
+            str(exc) + (f"; test command failed: {failure}" if failure is not None else ""),
+            pending_report,
+        )
+        print(f"HTML evidence report incomplete: {reason}", file=sys.stderr)
+        try:
+            reports.mark_incomplete(pending_report, reason)
+        except Exception as diagnostic:
+            print(f"Cannot mark incomplete HTML report: {diagnostic}", file=sys.stderr)
+    try:
+        if run_dir is not None:
+            reports.link_run_files(pending_report, run_dir)
+        reports.publish(pending_report, output)
+    except (OSError, UnicodeError) as exc:
+        reporting_error = exc
+        print(
+            f"Cannot publish HTML report {output}: {exc}; retained {pending_report}",
+            file=sys.stderr,
+        )
+    else:
+        print(f"Final HTML report: {output.resolve().as_uri()}", flush=True)
+    if failure is not None:
+        raise failure
+    if reporting_error is not None:
+        raise catalog.WorkspaceError(
+            _report_message(f"HTML evidence report incomplete: {reporting_error}", pending_report)
+        ) from reporting_error
 
 
 def _report_message(message: str, pending: Path) -> str:
@@ -857,12 +1147,54 @@ def _report_message(message: str, pending: Path) -> str:
     return message
 
 
-def _run_report_child(args: list[str], *, cwd: Path, env: dict[str, str], hidden: str) -> None:
-    """Stream pytest progress while hiding only its unpublished report filename."""
+@contextmanager
+def _run_log(path: Path | None, metadata: dict[str, Any]) -> Iterator[Callable[[str], None]]:
+    """Keep logging failures from interrupting test execution and teardown."""
+    stream = None
+
+    def warn(error: OSError) -> None:
+        metadata["log_error"] = str(error)
+        print(f"Cannot save complete test log {path}: {error}", file=sys.stderr, flush=True)
+
+    def append(message: str) -> None:
+        nonlocal stream
+        if stream is not None:
+            try:
+                stream.write(message)
+            except OSError as exc:
+                warn(exc)
+                with suppress(OSError):
+                    stream.close()
+                stream = None
+
+    if path is not None:
+        try:
+            stream = path.open("w", encoding="utf-8", buffering=1)
+        except OSError as exc:
+            warn(exc)
+    try:
+        yield append
+    finally:
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError as exc:
+                warn(exc)
+
+
+def _run_report_child(
+    args: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    hidden: str,
+    log: Callable[[str], None],
+) -> None:
+    """Stream pytest progress and optionally save it beside the finalized report."""
     with subprocess.Popen(
         args,
         cwd=cwd,
-        env=env,
+        env={**env, "PYTHONUNBUFFERED": "1"},
         text=True,
         errors="replace",
         stdout=subprocess.PIPE,
@@ -873,7 +1205,9 @@ def _run_report_child(args: list[str], *, cwd: Path, env: dict[str, str], hidden
 
         def drain() -> None:
             for line in process.stdout:
-                print(_report_message(line, Path(hidden)), end="", flush=True)
+                message = _report_message(line, Path(hidden))
+                print(message, end="", flush=True)
+                log(message)
             process.wait()
 
         try:
@@ -894,13 +1228,18 @@ def _run_report_child(args: list[str], *, cwd: Path, env: dict[str, str], hidden
             )
 
 
-def active_environment(root: Path) -> Path:
+def _active_state(root: Path) -> dict[str, Any]:
     errors = inspect(root)
     if errors:
         raise catalog.WorkspaceError("Workspace is not ready: " + "; ".join(errors))
     state = get_state(root)
-    assert state is not None
-    return Path(state["env"])
+    if state is None:
+        raise catalog.WorkspaceError("No active installation state (make bootstrap)")
+    return state
+
+
+def active_environment(root: Path) -> Path:
+    return Path(_active_state(root)["env"])
 
 
 def run_command(root: Path, arguments: list[str]) -> None:

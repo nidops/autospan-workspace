@@ -104,7 +104,7 @@ def test_missing_profile_bench_is_actionable(tmp_path):
     plugin = tmp_path / "plugin"
     plugin.mkdir()
     with pytest.raises(catalog.WorkspaceError, match="Missing hardware bench configuration"):
-        plugins.config_path(tmp_path, "demo-plugin", plugin, {}, {}, None, require_explicit=True)
+        plugins.config_path(tmp_path, plugin, {}, {}, None, require_explicit=True)
 
 
 def test_report_output_has_permanent_uri_and_no_temporary_link(tmp_path, capsys):
@@ -139,7 +139,7 @@ def prepared(tmp_path, monkeypatch):
     (tmp_path / engine.TOOLS_REQUIREMENTS).write_text("fixture requirements\n")
     source = plugins.plugin_sources(plugins.read_catalog(tmp_path), "demo-plugin")
     heads = {"demo-plugin": "a" * 40}
-    checkout = plugins._worktree_path(tmp_path, "demo-plugin", "demo-plugin", "a" * 40)
+    checkout = engine.checkout_path(tmp_path, source[0])
     (checkout / "tests").mkdir(parents=True)
     (checkout / "pyproject.toml").write_text('[project]\nname="demo-plugin"\n')
     (checkout / "tests/pyproject.toml").write_text('[project]\nname="demo-acceptance"\n')
@@ -183,8 +183,7 @@ def prepared(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "environment", environment)
     monkeypatch.setattr(engine, "check_installed", lambda env, names: installed.append(names))
     monkeypatch.setattr(engine, "check_plugins", lambda *args: None)
-    # Keep real _current / state-path validation; bypass only Git worktree inspection.
-    monkeypatch.setattr(plugins, "_verify_worktree", lambda *args: None)
+    monkeypatch.setattr(plugins, "_verify_checkout", lambda *args: None)
     plugins.select_plugin(tmp_path, "demo-plugin", profile="lab")
     plugins._activate(tmp_path, "demo-plugin", source, heads, {"demo-plugin": checkout})
     return tmp_path, checkout, installed
@@ -281,20 +280,38 @@ def test_saved_profile_collects_exact_execution_selection(prepared, monkeypatch,
     bench = root / "private.local.yaml"
     bench.write_text("configured bench\n")
     calls = []
-    monkeypatch.setattr(engine, "run_hosted_tests", lambda args, **kw: calls.append((args, kw)))
-    options = ["--hardware", "-k", "ordinary_case", *(["--collect-only"] if collect else [])]
-    plugins.test(root, "demo-plugin", ["ordinary.py"], options, config=str(bench))
+    original_run = engine.run
+
+    def dispatch(args, **kwargs):
+        if args[1:4] == ["-m", "autospan", "test"]:
+            calls.append((args, kwargs))
+        else:
+            return original_run(args, **kwargs)
+
+    monkeypatch.setattr(engine, "run", dispatch)
+    options = [
+        "--hardware",
+        "-k",
+        "ordinary_case",
+        *(["--collect-only"] if collect else []),
+        "--",
+        "ordinary.py",
+    ]
+    plugins.test(root, "demo-plugin", [], options, config=str(bench))
     assert len(calls) == (1 if collect else 2)
     command, kwargs = calls[-1]
-    assert command[command.index("--") + 1 :] == ["ordinary.py", *options]
+    assert command[-2:] == ["--", "ordinary.py"]
     assert json.loads(command[command.index("--set") + 1].split("=", 1)[1]) == [
         "demo",
         "demo-acceptance",
     ]
     assert command[command.index("--config") + 1] == str(bench)
     assert kwargs["cwd"] == checkout
+    collection = calls[0][0]
+    assert "--collect-only" in collection[:-2]
+    assert collection[collection.index("--evidence-dir") + 1] == str(root / "artifacts/collections")
     if not collect:
-        assert calls[0][0] == [*command, "--collect-only"]
+        assert command[command.index("--") + 1 :] == options
     assert "--maintenance" not in command and "--destructive" not in command
 
 
@@ -305,12 +322,23 @@ def test_collection_failure_prevents_hardware_execution(prepared, monkeypatch):
 
     def fail(args, **kw):
         calls.append(args)
+        kw["log"]("collection failed\n")
         raise subprocess.CalledProcessError(5, args)
 
-    monkeypatch.setattr(engine, "run_hosted_tests", fail)
+    monkeypatch.setattr(engine, "_run_report_child", fail)
     with pytest.raises(subprocess.CalledProcessError):
-        plugins.test(root, "demo-plugin", [], ["--hardware"])
-    assert len(calls) == 1 and calls[0][-1] == "--collect-only"
+        plugins.test(root, "demo-plugin", [], ["--hardware", "--html=auto"])
+    assert len(calls) == 1 and "--collect-only" in calls[0]
+    runs = root / "artifacts/runs"
+    run = runs / (runs / "latest.txt").read_text().strip()
+    assert Path(calls[0][calls[0].index("--evidence-dir") + 1]) == run / "collection"
+    metadata = json.loads((run / "run.json").read_text())
+    assert (metadata["status"], metadata["exit_code"]) == ("failed", 5)
+    assert metadata["failed_phase"] == "collection"
+    assert "collection failed" in (run / "run.log").read_text()
+    report = (run / "report.html").read_text()
+    assert "Hardware collection failed before test execution" in report
+    assert 'href="run.log"' in report
 
 
 @pytest.mark.parametrize("collect", [False, True])
@@ -325,8 +353,8 @@ def test_missing_bench_prevents_test_dispatch(prepared, monkeypatch, collect):
 def test_fake_profile_cannot_supply_implicit_hardware_bench(prepared, monkeypatch, command):
     root, checkout, _ = prepared
     manifest = plugins._load_manifest(checkout)
-    monkeypatch.setattr(plugins, "active", lambda *a, **kw: (root / "env", checkout, manifest))
-    monkeypatch.setattr(plugins, "_read_state", lambda *a: {"scenario_packages": []})
+    manifest["profiles"]["fake"]["scenario_packages"] = ["tests"]
+    monkeypatch.setattr(plugins, "_load_manifest", lambda path: manifest)
     with pytest.raises(catalog.WorkspaceError, match="hardware profile"):
         if command == "test":
             plugins.test(root, "demo-plugin", [], ["--hardware", "--co"], profile="fake")
@@ -488,7 +516,7 @@ def test_interactive_report_restores_pytest_colors(tmp_path, monkeypatch):
 
     commands = []
 
-    def run_child(args, *, cwd, env, hidden):
+    def run_child(args, *, cwd, env, hidden, log):
         commands.append(args)
         Path(hidden).write_text("<html>complete</html>")
 

@@ -1,9 +1,10 @@
 # Record and repeat a run
 
 The example catalog uses `v1.0.0` tags for AutoSpan and StructWire. BLE follows
-`master`, so fetching it later can select different source code. To keep the same
-sources, put full commit SHAs in the selected
-repositories' `revision` fields in `repos.local.yaml`.
+`master`, so fetching it later can resolve a different commit. To keep the same
+sources, put full commit SHAs in the selected repositories' `revision` fields in
+`repos.local.yaml`. Use Git to check out those commits in existing repositories,
+then rerun `bootstrap`.
 
 After preparing the workspace, record its sources and installed packages:
 
@@ -14,9 +15,11 @@ python scripts/ws.py exec -- python -m pip check
 ```
 
 `freeze` prints the directory containing the source catalog and package inventory.
-Keep that directory with the Workspace commit, operating system, selected profile,
-test command, configuration and run evidence. Keep private bench identities and
-captured data out of public reports.
+Keep it with the Workspace commit, operating system, test command and configuration.
+For runs with automatic reports, keep the entire `artifacts/runs/` entry.
+`run.json` records the outcome, selected profile, source commits and the SHA-256
+digest of the top-level bench config for hosted runs. Keep private bench identities
+and captured data out of public reports.
 
 The saved source catalog records exact Git commits. The package inventory records
 what pip installed, but it is not a portable installation lock: local paths and

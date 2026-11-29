@@ -1,9 +1,4 @@
-"""Project/plugin-oriented workspace orchestration.
-
-Every Git checkout stays below repos/.  Ordinary developer checkouts remain at
-repos/<catalog-path>; pinned per-plugin worktrees live at repos/.isolated/.
-Global Kconfig selection supports editable development in the ordinary checkouts.
-"""
+"""Prepare plugin environments from the ordinary checkouts under repos/."""
 
 from __future__ import annotations
 
@@ -12,12 +7,15 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from . import catalog, engine
 
-PLUGIN_STATE_SCHEMA = 1
+PLUGIN_STATE_SCHEMA = 2
 
 
 def read_catalog(root: Path) -> dict[str, Any]:
@@ -71,33 +69,57 @@ def plugin_sources(doc: dict[str, Any], plugin: str) -> list[dict[str, Any]]:
     return [selected[name] for name in needed]
 
 
-def selected_plugin(root: Path) -> str | None:
+def read_selection(root: Path) -> dict[str, Any]:
     path = root / ".generated" / "active-plugin.json"
-    if not path.exists():
-        return None
     _safe_directory(root, path.parent)
     if path.is_symlink():
         raise catalog.WorkspaceError(f"Plugin selection must not be a symlink: {path}")
+    if not path.exists():
+        return {}
     try:
         value = json.loads(path.read_text(encoding="utf8"))
     except (ValueError, OSError) as exc:
         raise catalog.WorkspaceError(f"Invalid plugin selection {path}: {exc}") from exc
-    if (
-        not isinstance(value, dict)
-        or value.get("schema") != 1
-        or not isinstance(value.get("plugin"), str)
+    if not isinstance(value, dict) or value.get("schema") != 1 or "plugin" not in value:
+        raise catalog.WorkspaceError(f"Invalid plugin selection: {path}")
+    plugin = value["plugin"]
+    if isinstance(plugin, str) and not catalog.NAME.fullmatch(plugin):
+        raise catalog.WorkspaceError(f"Invalid plugin selection: {path}")
+    if not isinstance(plugin, str) and (
+        plugin is not None or value.get("profile") is not None or "config" not in value
     ):
         raise catalog.WorkspaceError(f"Invalid plugin selection: {path}")
-    return resolve_plugin(read_catalog(root), value["plugin"])
+    return value
+
+
+def selected_plugin(root: Path) -> str | None:
+    plugin = read_selection(root).get("plugin")
+    return resolve_plugin(read_catalog(root), plugin) if plugin is not None else None
+
+
+def _selection_for_plugin(root: Path, plugin: str) -> dict[str, Any]:
+    return _matching_selection(read_catalog(root), plugin, read_selection(root))
+
+
+def _matching_selection(doc: dict, plugin: str, selection: dict) -> dict:
+    name = selection.get("plugin")
+    if name is None:
+        return {}
+    try:
+        selected = resolve_plugin(doc, name)
+    except catalog.WorkspaceError:
+        # A removed catalog entry cannot supply defaults to an explicit plugin.
+        return {}
+    return selection if selected == resolve_plugin(doc, plugin) else {}
 
 
 def selected_profile(root: Path, plugin: str) -> str | None:
     """Return saved profile only for the active project, never for an override."""
-    if selected_plugin(root) != resolve_plugin(read_catalog(root), plugin):
-        return None
-    path = root / ".generated" / "active-plugin.json"
-    value = json.loads(path.read_text(encoding="utf8"))
-    profile = value.get("profile")
+    return _saved_profile(_selection_for_plugin(root, plugin))
+
+
+def _saved_profile(selection: dict) -> str | None:
+    profile = selection.get("profile")
     if profile is not None and (
         not isinstance(profile, str) or not catalog.NAME.fullmatch(profile)
     ):
@@ -105,7 +127,65 @@ def selected_profile(root: Path, plugin: str) -> str | None:
     return profile
 
 
-def select_plugin(root: Path, name: str | None = None, *, profile: str | None = None) -> str:
+def selected_config(
+    root: Path, plugin: str | None = None, profile: str | None = None
+) -> str | None:
+    """Return the bench bound to the effective plugin/profile or editable context."""
+    selection = _selection_for_plugin(root, plugin) if plugin is not None else read_selection(root)
+    if plugin is None and selection.get("plugin") is not None:
+        return None
+    return bound_config(selection, profile)
+
+
+def bound_config(selection: dict, profile: str | None = None) -> str | None:
+    if selection.get("profile") != profile:
+        return None
+    config = selection.get("config")
+    if "config" in selection:
+        validate_config_path(config)
+    return config
+
+
+def validate_config_path(config: Any) -> None:
+    if not isinstance(config, str) or not config.strip() or "\x00" in config:
+        raise catalog.WorkspaceError("Invalid bench configuration path. Provide a nonempty path.")
+
+
+def _bench_path(root: Path, checkout: Path | None, config: str) -> Path:
+    """Return the absolute bench path without following symlinks."""
+    validate_config_path(config)
+    path = Path(config)
+    workspace_path = root / path
+    if checkout is not None and not workspace_path.is_file() and (checkout / path).is_file():
+        return (checkout / path).absolute()
+    return workspace_path.absolute()
+
+
+def _plugin_checkout(root: Path, doc: dict[str, Any], plugin: str) -> Path:
+    return root / "repos" / doc["repositories"][plugin].get("path", plugin)
+
+
+def select_config(root: Path, config: str) -> None:
+    """Bind a bench to the current selection or the global editable workspace."""
+    with engine.operation_lock(root):
+        selection = read_selection(root) or {"schema": 1, "plugin": None, "profile": None}
+        checkout = None
+        if selection["plugin"] is not None:
+            doc = read_catalog(root)
+            checkout = _plugin_checkout(root, doc, resolve_plugin(doc, selection["plugin"]))
+        config = str(_bench_path(root, checkout, config))
+        selection["config"] = config
+        engine.atomic_json(root / ".generated" / "active-plugin.json", selection)
+    print(f"Selected bench configuration: {config}")
+
+
+def select_plugin(
+    root: Path,
+    name: str | None = None,
+    *,
+    profile: str | None = None,
+    config: str | None = None,
+) -> str:
     doc = read_catalog(root)
     if name is None:
         candidates = plugin_names(doc)
@@ -124,11 +204,24 @@ def select_plugin(root: Path, name: str | None = None, *, profile: str | None = 
         raise catalog.WorkspaceError(f"Invalid profile name: {profile!r}")
     with engine.operation_lock(root):
         _safe_directory(root, root / ".generated")
+        if config is not None:
+            config = str(_bench_path(root, _plugin_checkout(root, doc, plugin), config))
+        else:
+            try:
+                config = selected_config(root, plugin, profile)
+            except catalog.WorkspaceError:
+                # Explicit reselection can repair a stale or malformed selection.
+                pass
+        selection = {"schema": 1, "plugin": plugin, "profile": profile}
+        if config is not None:
+            selection["config"] = config
         engine.atomic_json(
             root / ".generated" / "active-plugin.json",
-            {"schema": 1, "plugin": plugin, "profile": profile},
+            selection,
         )
     print(f"Selected plugin: {plugin}" + (f" / profile: {profile}" if profile else ""))
+    if config is not None:
+        print(f"Selected bench configuration: {config}")
     return plugin
 
 
@@ -136,7 +229,7 @@ def deselect_plugin(root: Path) -> None:
     with engine.operation_lock(root):
         _safe_directory(root, root / ".generated")
         (root / ".generated" / "active-plugin.json").unlink(missing_ok=True)
-    print("Cleared default plugin selection; commands now use global Kconfig selection")
+    print("Cleared the selected plugin, profile and bench. Using global Kconfig selection.")
 
 
 def show_plugins(root: Path) -> None:
@@ -151,10 +244,6 @@ def show_plugins(root: Path) -> None:
 
 def state_path(root: Path, plugin: str) -> Path:
     return root / ".generated" / "plugins" / plugin / "state.json"
-
-
-def checkout_base(root: Path, plugin: str) -> Path:
-    return root / "repos" / ".isolated" / plugin
 
 
 def env_base(root: Path, plugin: str) -> Path:
@@ -174,68 +263,61 @@ def _safe_directory(root: Path, path: Path) -> None:
             raise catalog.WorkspaceError(f"Expected directory: {current}")
 
 
-def _resolve_heads(root: Path, sources: list[dict[str, Any]]) -> dict[str, str]:
-    """Fetch objects, but NEVER move the developer checkouts at repos/<name>."""
-    engine.assert_safe_checkouts(root, sources, require_clean=False)
-    resolved: dict[str, str] = {}
-    for source in sources:
-        dest = engine.checkout_path(root, source)
-        if not dest.exists():
-            _safe_directory(root, dest.parent)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            engine.git(root, "clone", "--origin", "origin", "--", source["url"], str(dest))
-        sha = engine.fetch_revision(root, dest, source["revision"])
-        resolved[source["name"]] = sha
-    return resolved
+def _require_head(path: Path, sha: str) -> None:
+    head = engine.git_head(path)
+    if head != sha:
+        raise catalog.WorkspaceError(
+            f"Checkout {path} is at {head}, expected {sha}. "
+            f"Use Git to check out {sha}, or update the configured revision and run bootstrap."
+        )
 
 
-def _worktree_path(root: Path, plugin: str, name: str, sha: str) -> Path:
-    return checkout_base(root, plugin) / name / sha
-
-
-def _verify_worktree(root: Path, path: Path, source: dict[str, Any], sha: str) -> None:
-    _safe_directory(root, path.parent)
-    if (
-        path.is_symlink()
-        or not path.is_dir()
-        or not (path / ".git").exists()
-        or (path / ".git").is_symlink()
+def _verify_checkout(
+    root: Path, path: Path, source: dict[str, Any], sha: str | None = None
+) -> None:
+    if (path / ".git").is_symlink():
+        raise catalog.WorkspaceError(f"Symlink Git metadata is not allowed: {path / '.git'}")
+    engine.assert_safe_checkouts(root, [source], require_clean=False)
+    if not path.exists():
+        if sha is not None:
+            raise catalog.WorkspaceError(f"Checkout missing: {path}. Run bootstrap to clone it.")
+        return
+    if engine.git(
+        root,
+        "-C",
+        str(path),
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+        "--ignore-submodules=none",
+        output=True,
     ):
-        raise catalog.WorkspaceError(f"Missing or unsafe pinned checkout: {path}")
-    if engine.git_head(path) != sha:
-        raise catalog.WorkspaceError(f"Pinned checkout HEAD changed: {path}")
-    if (
-        engine.git(root, "-C", str(path), "remote", "get-url", "origin", output=True)
-        != source["url"]
-    ):
-        raise catalog.WorkspaceError(f"Pinned checkout origin changed: {path}")
-    if engine.git(root, "-C", str(path), "status", "--porcelain", output=True):
-        raise catalog.WorkspaceError(f"Pinned checkout is dirty: {path}")
+        raise catalog.WorkspaceError(f"Checkout is dirty: {path}. Commit or stash changes first.")
+    if sha is not None:
+        _require_head(path, sha)
 
 
-def _ensure_worktrees(
-    root: Path, plugin: str, sources: list[dict[str, Any]], heads: dict[str, str]
-) -> dict[str, Path]:
-    paths: dict[str, Path] = {}
-    for source in sources:
-        name = source["name"]
-        path = _worktree_path(root, plugin, name, heads[name])
-        _safe_directory(root, path.parent)
-        if not path.exists() and not path.is_symlink():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            engine.git(
-                root,
-                "-C",
-                str(engine.checkout_path(root, source)),
-                "worktree",
-                "add",
-                "--detach",
-                str(path),
-                heads[name],
-            )
-        _verify_worktree(root, path, source, heads[name])
-        paths[name] = path
-    return paths
+def _prepare_checkout(root: Path, source: dict[str, Any]) -> str:
+    """Resolve the configured ref and clone missing sources at that commit."""
+    path = engine.checkout_path(root, source)
+    _verify_checkout(root, path, source)
+    if path.exists():
+        sha = engine.fetch_revision(root, path, source["revision"])
+        _require_head(path, sha)
+        return sha
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".clone-") as directory:
+        clone = Path(directory)
+        engine.git(
+            root, "clone", "--no-checkout", "--origin", "origin", "--", source["url"], str(clone)
+        )
+        sha = engine.fetch_revision(root, clone, source["revision"])
+        engine.git(root, "-C", str(clone), "checkout", "--detach", sha)
+        if path.exists() or path.is_symlink():
+            raise catalog.WorkspaceError(f"Checkout appeared during preparation: {path}")
+        clone.rename(path)
+    return sha
 
 
 def _load_manifest(plugin_checkout: Path) -> dict[str, Any]:
@@ -387,23 +469,6 @@ def _read_state(root: Path, plugin: str) -> dict[str, Any] | None:
     return state
 
 
-def _state_checkouts(
-    root: Path, plugin: str, sources: list[dict[str, Any]], state: dict[str, Any]
-) -> dict[str, Path]:
-    result = {}
-    for source in sources:
-        name = source["name"]
-        sha = state["heads"].get(name)
-        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
-            raise catalog.WorkspaceError(f"Missing pinned SHA for {name}")
-        expected = _worktree_path(root, plugin, name, sha)
-        if state["checkouts"].get(name) != str(expected.relative_to(root)):
-            raise catalog.WorkspaceError(f"Invalid pinned checkout path for {name}")
-        _verify_worktree(root, expected, source, sha)
-        result[name] = expected
-    return result
-
-
 def _activate(
     root: Path,
     plugin: str,
@@ -431,6 +496,9 @@ def _activate(
         **({"extra_packages": extras} if extras else {}),
     )
     engine.check_plugins(env, profile_data.get("plugins", []))
+    for source in sources:
+        component = source["name"]
+        _verify_checkout(root, checkouts[component], source, heads[component])
     state = {
         "schema": PLUGIN_STATE_SCHEMA,
         "plugin": plugin,
@@ -447,41 +515,42 @@ def _activate(
         ]
         + [engine.package_name(package) for package in extras],
     }
-    # Commit state only after sources, metadata, installation and pip check succeeded.
+    # Publish the prepared state only after all installation checks pass.
     _safe_directory(root, state_path(root, plugin).parent)
     engine.atomic_json(state_path(root, plugin), state)
     print(f"Prepared {plugin}: {env}")
 
 
 def bootstrap(root: Path, name: str) -> None:
+    """Prepare ordinary checkouts at configured revisions and install the environment."""
     with engine.operation_lock(root):
         doc = read_catalog(root)
         plugin = resolve_plugin(doc, name)
         catalog_sources = plugin_sources(doc, plugin)
         plugin_source = next(p for p in catalog_sources if p["name"] == plugin)
-        # Resolve the plugin first: its own pinned metadata may specify distinct
-        # dependency revisions for this project. No developer checkout is moved.
-        plugin_head = _resolve_heads(root, [plugin_source])
-        plugin_checkout = _ensure_worktrees(root, plugin, [plugin_source], plugin_head)[plugin]
-        manifest = _load_manifest(plugin_checkout)
+        # The plugin's committed manifest may override dependency revisions.
+        heads = {plugin: _prepare_checkout(root, plugin_source)}
+        manifest = _load_manifest(engine.checkout_path(root, plugin_source))
         sources = _effective_sources(catalog_sources, plugin, manifest)
-        dependencies = [source for source in sources if source["name"] != plugin]
-        heads = {**_resolve_heads(root, dependencies), **plugin_head}
-        checkouts = _ensure_worktrees(root, plugin, sources, heads)
+        for source in sources:
+            if source["name"] != plugin:
+                heads[source["name"]] = _prepare_checkout(root, source)
+        checkouts = {source["name"]: engine.checkout_path(root, source) for source in sources}
         _activate(root, plugin, sources, heads, checkouts)
 
 
 def install(root: Path, name: str) -> None:
-    """Reinstall from existing pinned sources without fetching or changing Git HEAD."""
+    """Reinstall from the already prepared checkout revisions."""
     with engine.operation_lock(root):
-        plugin, sources, state, checkouts = _current(root, name)
+        plugin, sources, state, checkouts, _ = _current(root, name)
         _activate(root, plugin, sources, state["heads"], checkouts)
 
 
 def _current(
-    root: Path, name: str
-) -> tuple[str, list[dict[str, Any]], dict[str, Any], dict[str, Path]]:
-    doc = read_catalog(root)
+    root: Path, name: str, doc: dict | None = None
+) -> tuple[str, list[dict[str, Any]], dict[str, Any], dict[str, Path], dict[str, Any]]:
+    if doc is None:
+        doc = read_catalog(root)
     plugin = resolve_plugin(doc, name)
     catalog_sources = plugin_sources(doc, plugin)
     state = _read_state(root, plugin)
@@ -491,11 +560,12 @@ def _current(
         )
     plugin_source = next(p for p in catalog_sources if p["name"] == plugin)
     plugin_sha = state["heads"].get(plugin)
-    if not isinstance(plugin_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", plugin_sha):
-        raise catalog.WorkspaceError(f"Plugin {plugin} pinned commit missing")
-    plugin_checkout = _worktree_path(root, plugin, plugin, plugin_sha)
-    _verify_worktree(root, plugin_checkout, plugin_source, plugin_sha)
-    sources = _effective_sources(catalog_sources, plugin, _load_manifest(plugin_checkout))
+    if plugin_sha is None:
+        raise catalog.WorkspaceError(f"Plugin {plugin} prepared commit missing. Run bootstrap.")
+    plugin_checkout = engine.checkout_path(root, plugin_source)
+    _verify_checkout(root, plugin_checkout, plugin_source, plugin_sha)
+    manifest = _load_manifest(plugin_checkout)
+    sources = _effective_sources(catalog_sources, plugin, manifest)
     if state["selection_sha256"] != _source_digest(sources) or state["selected"] != [
         p["name"] for p in sources
     ]:
@@ -504,53 +574,93 @@ def _current(
         )
     if set(state["heads"]) != {p["name"] for p in sources}:
         raise catalog.WorkspaceError(f"Plugin {plugin} source selection changed")
-    checkouts = _state_checkouts(root, plugin, sources, state)
-    return plugin, sources, state, checkouts
+    checkouts = {source["name"]: engine.checkout_path(root, source) for source in sources}
+    if state["checkouts"] != {
+        name: str(path.relative_to(root)) for name, path in checkouts.items()
+    }:
+        raise catalog.WorkspaceError(f"Plugin {plugin} checkout paths changed. Run bootstrap.")
+    for source in sources:
+        component = source["name"]
+        if component != plugin:
+            _verify_checkout(root, checkouts[component], source, state["heads"][component])
+    return plugin, sources, state, checkouts, manifest
+
+
+@dataclass
+class _RunContext:
+    env: Path
+    checkout: Path
+    manifest: dict
+    state: dict
+    profile: str | None
+    selection: dict
+    tests: list[str]
+
+    def scenario_profile(self) -> dict:
+        profile = _profile(self.manifest, self.profile)
+        if profile.get("scenario_packages", []) != self.state.get("scenario_packages", []):
+            raise catalog.WorkspaceError(
+                "Profile uses different scenario packages; select it and bootstrap first"
+            )
+        if self.profile != self.state.get("profile"):
+            engine.check_plugins(self.env, profile.get("plugins", []))
+        return profile
+
+
+def _ready(
+    root: Path, name: str, profile: str | None = None, selection: dict | None = None
+) -> _RunContext:
+    doc = read_catalog(root)
+    plugin, sources, state, checkouts, manifest = _current(root, name, doc)
+    selection = _matching_selection(
+        doc, plugin, read_selection(root) if selection is None else selection
+    )
+    saved_profile = _saved_profile(selection)
+    env = Path(state["env"])
+    base = env_base(root, plugin)
+    _safe_directory(root, base)
+    if base.is_symlink() or env.is_symlink() or env.parent != base:
+        raise catalog.WorkspaceError(
+            "Active environment path is outside the plugin environment directory"
+        )
+    if env.name != state["env_key"] and not env.name.startswith(state["env_key"] + "-"):
+        raise catalog.WorkspaceError("Active environment name does not match its fingerprint")
+    profile_name = state.get("profile")
+    profile_data = _profile(manifest, profile_name)
+    if state.get("scenario_packages", []) != profile_data.get("scenario_packages", []):
+        raise catalog.WorkspaceError("Prepared scenario packages changed; rebootstrap the profile")
+    if profile is None and selection and saved_profile != profile_name:
+        raise catalog.WorkspaceError("Saved profile changed; run bootstrap to prepare it")
+    extras = [checkouts[plugin] / p for p in profile_data.get("scenario_packages", [])]
+    key = engine.env_fingerprint(
+        sources,
+        state["heads"],
+        {"AUTOSPAN_EDITABLE": False},
+        root,
+        checkouts=checkouts,
+        **({"extra_packages": extras} if extras else {}),
+    )
+    if key != state["env_key"]:
+        raise catalog.WorkspaceError("Source or environment fingerprint changed; reinstall plugin")
+    if not (env / ".ready").is_file() or (env / ".ready").read_text() != key:
+        raise catalog.WorkspaceError("Active plugin environment is not ready")
+    expected = [p["python"]["distribution"] for p in sources if p["python"]]
+    expected += [engine.package_name(package) for package in extras]
+    if state.get("distributions") != expected:
+        raise catalog.WorkspaceError("Installed distribution selection changed")
+    engine.check_installed(env, expected)
+    profile = profile if profile is not None else saved_profile
+    engine.check_plugins(env, profile_data.get("plugins", []))
+    return _RunContext(
+        env, checkouts[plugin], manifest, state, profile, selection, sources[-1]["tests"]
+    )
 
 
 def inspect(root: Path, name: str, *, profile: str | None = None) -> list[str]:
     try:
-        plugin, sources, state, checkouts = _current(root, name)
-        env = Path(state["env"])
-        base = env_base(root, plugin)
-        _safe_directory(root, base)
-        if base.is_symlink() or env.is_symlink() or env.parent != base:
-            return ["Active environment path is outside the plugin environment directory"]
-        if env.name != state["env_key"] and not env.name.startswith(state["env_key"] + "-"):
-            return ["Active environment name does not match its fingerprint"]
-        manifest = _load_manifest(checkouts[plugin])
-        profile_name = state.get("profile")
-        profile_data = _profile(manifest, profile_name)
-        if state.get("scenario_packages", []) != profile_data.get("scenario_packages", []):
-            return ["Prepared scenario packages changed; rebootstrap the profile"]
-        if (
-            profile is None
-            and selected_plugin(root) == plugin
-            and selected_profile(root, plugin) != profile_name
-        ):
-            return ["Saved profile changed; run bootstrap to prepare it"]
-        extras = [checkouts[plugin] / p for p in profile_data.get("scenario_packages", [])]
-        key = engine.env_fingerprint(
-            sources,
-            state["heads"],
-            {"AUTOSPAN_EDITABLE": False},
-            root,
-            checkouts=checkouts,
-            **({"extra_packages": extras} if extras else {}),
-        )
-        if key != state["env_key"]:
-            return ["Pinned source or environment fingerprint changed; reinstall plugin"]
-        if not (env / ".ready").is_file() or (env / ".ready").read_text() != key:
-            return ["Active plugin environment is not ready"]
-        expected = [p["python"]["distribution"] for p in sources if p["python"]]
-        expected += [engine.package_name(package) for package in extras]
-        if state.get("distributions") != expected:
-            return ["Installed distribution selection changed"]
-        _load_manifest(checkouts[plugin])
-        engine.check_installed(env, expected)
-        engine.check_plugins(env, profile_data.get("plugins", []))
+        _ready(root, name, profile)
         return []
-    except (catalog.WorkspaceError, OSError, ValueError, UnicodeError) as exc:
+    except (catalog.WorkspaceError, OSError, ValueError, subprocess.CalledProcessError) as exc:
         return [str(exc)]
 
 
@@ -583,26 +693,8 @@ def status(root: Path, name: str) -> None:
 def active(
     root: Path, name: str, *, profile: str | None = None
 ) -> tuple[Path, Path, dict[str, Any]]:
-    errors = inspect(root, name, **({"profile": profile} if profile is not None else {}))
-    if errors:
-        raise catalog.WorkspaceError("Plugin not ready: " + "; ".join(errors))
-    plugin, _, state, checkouts = _current(root, name)
-    return Path(state["env"]), checkouts[plugin], _load_manifest(checkouts[plugin])
-
-
-def _execution_profile(
-    root: Path, name: str, manifest: dict[str, Any], profile: str | None
-) -> tuple[str | None, dict[str, Any]]:
-    profile = profile if profile is not None else selected_profile(root, name)
-    data = _profile(manifest, profile)
-    state = _read_state(root, resolve_plugin(read_catalog(root), name))
-    if state is None:
-        raise catalog.WorkspaceError("Plugin not prepared; select a profile and bootstrap first")
-    if data.get("scenario_packages", []) != state.get("scenario_packages", []):
-        raise catalog.WorkspaceError(
-            "Profile uses different scenario packages; select it and bootstrap first"
-        )
-    return profile, data
+    context = _ready(root, name, profile)
+    return context.env, context.checkout, context.manifest
 
 
 def _profile_options(profile_data: dict[str, Any]) -> list[str]:
@@ -618,21 +710,31 @@ def test(
     *,
     profile: str | None = None,
     config: str | None = None,
+    selection: dict | None = None,
 ) -> None:
-    env, checkout, manifest = active(
-        root, name, **({"profile": profile} if profile is not None else {})
-    )
-    profile, profile_data = _execution_profile(root, name, manifest, profile)
+    context = _ready(root, name, profile, selection)
+    env, checkout, manifest = context.env, context.checkout, context.manifest
+    profile, profile_data = context.profile, context.scenario_profile()
+    if config is None:
+        config = bound_config(context.selection, profile)
     if profile_data.get("hardware") and "--hardware" not in options:
         raise catalog.WorkspaceError("Hardware profile requires explicit --hardware gate")
     if "--hardware" in options and not profile_data.get("hardware") and config is None:
         raise catalog.WorkspaceError(
             "Select and bootstrap a hardware profile, or pass CONFIG=bench.local.yaml"
         )
+    state = context.state
+    plugin = state["plugin"]
+    process_env = engine.execution_environment(env)
+    run_info = {
+        "project": plugin,
+        "mode": "pinned",
+        "profile": profile,
+        "source_revisions": state["heads"],
+    }
     if config is not None or profile_data.get("hardware") or "--hardware" in options:
         bench = config_path(
             root,
-            name,
             checkout,
             manifest,
             profile_data,
@@ -643,7 +745,6 @@ def test(
         # AutoSpan owns collection of installed scenario packages and validates
         # explicit selectors within those packages.
         selectors = paths or profile_data.get("tests", [])
-        engine.check_plugins(env, profile_data.get("plugins", []))
         command = [
             str(engine.python_path(env)),
             "-m",
@@ -656,27 +757,15 @@ def test(
             *selectors,
             *options,
         ]
-        if "--hardware" in options and not any(
-            flag in options for flag in ("--collect-only", "--collectonly", "--co")
-        ):
-            # Exact same selectors and options; no runtime acquisition in collection.
-            print("Collecting before hardware execution", flush=True)
-            engine.run_hosted_tests(
-                [*command, "--collect-only"],
-                cwd=checkout,
-                env=engine.execution_environment(env),
-            )
         engine.run_hosted_tests(
             command,
             cwd=checkout,
-            env=engine.execution_environment(env),
+            env=process_env,
+            workspace_root=root,
+            run_info=run_info,
         )
         return
-    doc = read_catalog(root)
-    plugin = resolve_plugin(doc, name)
-    selected = plugin_sources(doc, plugin)
-    plugin_source = next(p for p in selected if p["name"] == plugin)
-    suites = paths or profile_data.get("tests", manifest.get("tests", plugin_source["tests"]))
+    suites = paths or profile_data.get("tests", manifest.get("tests", context.tests))
     if not suites:
         raise catalog.WorkspaceError(f"Plugin {plugin} has no configured tests")
     if not paths:
@@ -694,7 +783,9 @@ def test(
             *options,
         ],
         cwd=checkout,
-        env=engine.execution_environment(env),
+        env=process_env,
+        workspace_root=root,
+        run_info=run_info,
     )
 
 
@@ -709,7 +800,6 @@ def exec_command(root: Path, name: str, arguments: list[str]) -> None:
 
 def config_path(
     root: Path,
-    name: str,
     checkout: Path,
     manifest: dict[str, Any],
     profile_data: dict[str, Any],
@@ -718,6 +808,8 @@ def config_path(
     require_explicit: bool = False,
 ) -> Path:
     """Resolve explicit and profile-owned benches without guessing hardware."""
+    if config is not None:
+        config = str(_bench_path(root, checkout, config))
     configured = config or profile_data.get("console", {}).get("config")
     if require_explicit and not configured:
         raise catalog.WorkspaceError(
@@ -727,14 +819,9 @@ def config_path(
     configured = configured or manifest.get("console", {}).get("config", "autospan.fake.yaml")
     path = Path(configured)
     if not path.is_absolute():
-        # Plugin-owned tracked configs resolve from the pinned source. Explicit
-        # local overrides can also live in the ordinary developer checkout or
-        # be addressed relative to the workspace root.
-        plugin = resolve_plugin(read_catalog(root), name)
-        source = next(p for p in plugin_sources(read_catalog(root), plugin) if p["name"] == plugin)
         candidates = [checkout / path]
-        if config is not None or profile_data.get("console", {}).get("config"):
-            candidates.extend([engine.checkout_path(root, source) / path, root / path])
+        if profile_data.get("console", {}).get("config"):
+            candidates.append(root / path)
         path = next((candidate for candidate in candidates if candidate.is_file()), candidates[0])
     if not path.is_file():
         raise catalog.WorkspaceError(f"Bench configuration missing: {path}")
@@ -742,12 +829,19 @@ def config_path(
 
 
 def console(
-    root: Path, name: str, config: str | None, arguments: list[str], *, profile: str | None = None
+    root: Path,
+    name: str,
+    config: str | None,
+    arguments: list[str],
+    *,
+    profile: str | None = None,
+    selection: dict | None = None,
 ) -> None:
-    env, checkout, manifest = active(
-        root, name, **({"profile": profile} if profile is not None else {})
-    )
-    profile, profile_data = _execution_profile(root, name, manifest, profile)
+    context = _ready(root, name, profile, selection)
+    env, checkout, manifest = context.env, context.checkout, context.manifest
+    profile, profile_data = context.profile, context.scenario_profile()
+    if config is None:
+        config = bound_config(context.selection, profile)
     if profile_data.get("hardware") and "--hardware" not in arguments:
         arguments = ["--hardware", *arguments]
     if "--hardware" in arguments and not profile_data.get("hardware") and config is None:
@@ -756,14 +850,12 @@ def console(
         )
     path = config_path(
         root,
-        name,
         checkout,
         manifest,
         profile_data,
         config,
         require_explicit="--hardware" in arguments,
     )
-    engine.check_plugins(env, profile_data.get("plugins", []))
     process_env = engine.execution_environment(env)
     engine.run(
         [
@@ -782,9 +874,9 @@ def console(
 
 
 def freeze(root: Path, name: str) -> Path:
-    """Audit snapshot, NOT a portable lockfile."""
+    """Record the prepared source revisions and installed packages for auditing."""
     with engine.operation_lock(root):
-        plugin, sources, state, _ = _current(root, name)
+        plugin, sources, state, _, _ = _current(root, name)
         if not doctor(root, plugin):
             raise catalog.WorkspaceError("Cannot freeze an unhealthy plugin")
         dest = root / ".generated" / "plugins" / plugin / "snapshot"

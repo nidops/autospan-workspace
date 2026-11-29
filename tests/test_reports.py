@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
@@ -166,9 +167,11 @@ def test_manifest_paths_cannot_escape_run(tmp_path):
 
 
 @pytest.mark.parametrize("exitcode", [0, 1])
+@pytest.mark.parametrize("use_workspace_root", [False, True])
 def test_hosted_report_finalizes_after_command_and_preserves_exitcode(
-    tmp_path, monkeypatch, exitcode
+    tmp_path, monkeypatch, exitcode, use_workspace_root
 ):
+    root = tmp_path / "workspace" if use_workspace_root else None
     output = tmp_path / "report.html"
     pytest_html(output)  # A stale report must not be reused.
     args = [
@@ -180,13 +183,13 @@ def test_hosted_report_finalizes_after_command_and_preserves_exitcode(
         "bench.yaml",
         "--",
         "--html",
-        str(output),
+        output.name,
     ]
 
     def run(command, **kwargs):
-        assert not output.exists()
+        assert output.is_file()
         parent = Path(command[command.index("--evidence-dir") + 1])
-        assert parent.is_relative_to(tmp_path / "artifacts/evidence")
+        assert parent.is_relative_to((root or tmp_path) / "artifacts/evidence")
         pytest_html(
             Path(command[-1].split("=", 1)[1]), {"test_peer": "Failed" if exitcode else "Passed"}
         )
@@ -197,10 +200,10 @@ def test_hosted_report_finalizes_after_command_and_preserves_exitcode(
     monkeypatch.setattr(engine, "_run_report_child", run)
     if exitcode:
         with pytest.raises(subprocess.CalledProcessError) as exc:
-            engine.run_hosted_tests(args, cwd=tmp_path, env={})
+            engine.run_hosted_tests(args, cwd=tmp_path, env={}, workspace_root=root)
         assert exc.value.returncode == exitcode
     else:
-        engine.run_hosted_tests(args, cwd=tmp_path, env={})
+        engine.run_hosted_tests(args, cwd=tmp_path, env={}, workspace_root=root)
     assert "Final run verdict: " + ("FAILED" if exitcode else "PASSED") in output.read_text()
 
 
@@ -231,13 +234,167 @@ def test_collection_does_not_replace_report(tmp_path, monkeypatch, hosted, expli
     args = ["python", "-m", *command, *([f"--html={output}"] if explicit else []), "--co"]
     runner = engine.run_hosted_tests if hosted else engine.run_pytest
     runner(args, cwd=tmp_path, env={})
+    if hosted:
+        i = args.index("--")
+        args[i:i] = ["--evidence-dir", str(tmp_path / "artifacts/collections")]
     assert calls == [[*args, "-p", "no:html", "-p", "pytest_html.plugin", "--html="]]
     assert output.read_text() == "previous report"
 
 
+def test_auto_reports_keep_previous_runs_and_log_failed_runs(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    child = (
+        "import pathlib,sys; "
+        "report=pathlib.Path(sys.argv[-1].split('=',1)[1]); "
+        "report.write_text('<html>result</html>'); "
+        "print('child stdout'); print('child stderr', file=sys.stderr); "
+        "print(report); sys.exit(int(sys.argv[1]))"
+    )
+    base = tmp_path / "artifacts/runs"
+    latest = base / "latest.txt"
+    context = {"cwd": checkout, "env": os.environ.copy(), "workspace_root": tmp_path}
+
+    args = [sys.executable, "-c", child]
+    engine.run_pytest([*args, "0", "--html=auto"], **context)
+    passed = base / latest.read_text().strip()
+    with pytest.raises(subprocess.CalledProcessError, match="exit status 3"):
+        engine.run_pytest([*args, "3", "--html", "auto"], **context)
+    failed = base / latest.read_text().strip()
+
+    assert passed != failed
+    assert (passed / "report.html").is_file()
+    for directory, status, exit_code in [(passed, "passed", 0), (failed, "failed", 3)]:
+        metadata = json.loads((directory / "run.json").read_text())
+        assert (metadata["status"], metadata["exit_code"]) == (status, exit_code)
+        assert metadata["report_available"] and metadata["log_available"]
+        log = (directory / "run.log").read_text()
+        assert "child stdout" in log and "child stderr" in log and ".report-" not in log
+
+    monkeypatch.setattr(engine, "run", lambda *args, **kwargs: None)
+    engine.run_pytest([*args, "0", "--html=auto", "--collect-only"], **context)
+    assert latest.read_text().strip() == failed.name
+    assert set(base.iterdir()) == {passed, failed, latest}
+
+
+def test_auto_hosted_report_keeps_bench_digest_and_linked_evidence(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    config = checkout / "bench.yaml"
+    config.write_bytes(b"components: {}\n")
+
+    def run_child(command, *, cwd, env, hidden, log):
+        evidence_root = Path(command[command.index("--evidence-dir") + 1])
+        assert (evidence_root.parent / "run.log").is_file()
+        evidence(evidence_root / "hosted")
+        pytest_html(Path(hidden))
+
+    monkeypatch.setattr(engine, "_run_report_child", run_child)
+    engine.run_hosted_tests(
+        ["python", "-m", "autospan", "test", "--config", "bench.yaml", "--", "--html=auto"],
+        cwd=checkout,
+        env={},
+        workspace_root=tmp_path,
+        run_info={"project": "demo", "profile": "lab", "source_revisions": {"demo": "abc"}},
+    )
+    base = tmp_path / "artifacts/runs"
+    directory = base / (base / "latest.txt").read_text().strip()
+    metadata = json.loads((directory / "run.json").read_text())
+    assert metadata["config_sha256"] == hashlib.sha256(config.read_bytes()).hexdigest()
+    assert metadata["source_revisions"] == {"demo": "abc"}
+    assert metadata["profile"] == "lab"
+    document = (directory / "report.html").read_text()
+    for target in ("evidence/hosted/manifest.json", "run.json", "run.log"):
+        assert f'href="{target}"' in document
+
+
+def test_run_log_write_failure_does_not_interrupt_child(tmp_path, monkeypatch, capsys):
+    class BrokenLog:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def write(self, line):
+            if self.stream.tell():
+                raise OSError("disk full")
+            self.stream.write(line)
+
+        def close(self):
+            self.stream.close()
+
+    original_open = Path.open
+
+    def open_path(path, *args, **kwargs):
+        if path.name == "run.log" and args == ("w",):
+            return BrokenLog(original_open(path, *args, **kwargs))
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_path)
+    child = (
+        "import pathlib,sys; "
+        "print('setup'); "
+        "pathlib.Path(sys.argv[-1].split('=',1)[1]).write_text('<html>result</html>'); "
+        "print('cleanup'); sys.exit(3)"
+    )
+    with pytest.raises(subprocess.CalledProcessError, match="exit status 3"):
+        engine.run_pytest(
+            [sys.executable, "-c", child, "--html=auto"],
+            cwd=tmp_path,
+            env=os.environ.copy(),
+            workspace_root=tmp_path,
+        )
+    captured = capsys.readouterr()
+    assert "setup" in captured.out and "cleanup" in captured.out
+    assert captured.err.count("Cannot save complete test log") == 1
+    assert "disk full" in captured.err
+    runs = tmp_path / "artifacts/runs"
+    directory = runs / (runs / "latest.txt").read_text().strip()
+    assert (directory / "report.html").is_file()
+    metadata = json.loads((directory / "run.json").read_text())
+    assert metadata["exit_code"] == 3 and "disk full" in metadata["log_error"]
+    assert metadata["log_available"] and (directory / "run.log").read_text() == "setup\n"
+
+
+def test_failed_run_keeps_exit_status_when_latest_pointer_cannot_be_written(
+    tmp_path, monkeypatch, capsys
+):
+    original_publish = reports.publish
+
+    def publish(source, destination):
+        if destination.name == "latest.txt":
+            raise OSError("pointer cannot be replaced")
+        original_publish(source, destination)
+
+    def run_child(args, **kwargs):
+        pytest_html(Path(kwargs["hidden"]))
+        raise subprocess.CalledProcessError(3, args)
+
+    monkeypatch.setattr(reports, "publish", publish)
+    monkeypatch.setattr(engine, "_run_report_child", run_child)
+    with pytest.raises(subprocess.CalledProcessError, match="exit status 3"):
+        engine.run_pytest(
+            ["python", "-m", "pytest", "--html=auto"], cwd=tmp_path, env={}, workspace_root=tmp_path
+        )
+    (directory,) = (tmp_path / "artifacts/runs").iterdir()
+    metadata = json.loads((directory / "run.json").read_text())
+    assert (metadata["status"], metadata["exit_code"]) == ("failed", 3)
+    assert "pointer cannot be replaced" in capsys.readouterr().err
+
+
+def test_failed_json_write_preserves_previous_record_and_cleans_up(tmp_path):
+    record = tmp_path / "run.json"
+    record.write_text('{"status":"running"}')
+    with pytest.raises(TypeError, match="JSON serializable"):
+        engine.atomic_json(record, {"status": object()})
+    assert json.loads(record.read_text()) == {"status": "running"}
+    assert list(tmp_path.iterdir()) == [record]
+
+
 @pytest.mark.skipif(os.name != "posix" or not shutil.which("make"), reason="GNU Make required")
 @pytest.mark.parametrize("autoload", [False, True])
-@pytest.mark.parametrize("mode", ["report", "collect", "collect-with-report"])
+@pytest.mark.parametrize(
+    "mode",
+    ["report", "report-with-terminator", "collect", "collect-with-report", "collect-from-ini"],
+)
 def test_report_plugin_loading_avoids_stdlib_collision(tmp_path, capfd, autoload, mode):
     """Exercise real pytest loading with a local reporter entry point, without pip."""
     original = Path(__file__).resolve().parents[1]
@@ -253,7 +410,10 @@ def test_report_plugin_loading_avoids_stdlib_collision(tmp_path, capfd, autoload
     )
     forwarded = json.loads(result.stdout)
     options = forwarded[forwarded.index("--") + 1 :] if mode != "collect" else []
-    if mode != "report":
+    collect_only = mode.startswith("collect")
+    if mode == "collect-from-ini":
+        (tmp_path / "pytest.ini").write_text("[pytest]\naddopts = --collect-only\n")
+    elif collect_only:
         options.append("--collect-only")
 
     # Model pytest-html's actual module/entry-point names. Real pytest must load
@@ -295,15 +455,16 @@ def test_report_plugin_loading_avoids_stdlib_collision(tmp_path, capfd, autoload
             "-q",
             "-W",
             "error::pytest.PytestAssertRewriteWarning",
-            "test_case.py",
             *options,
+            *(["--"] if mode == "report-with-terminator" else []),
+            "test_case.py",
         ],
         cwd=tmp_path,
         env=env,
     )
     captured = capfd.readouterr()
     assert "PytestAssertRewriteWarning" not in captured.out + captured.err
-    expected = "<html>completed report</html>" if mode == "report" else "previous report"
+    expected = "previous report" if collect_only else "<html>completed report</html>"
     assert output.read_text() == expected
 
 
@@ -315,7 +476,7 @@ def test_plain_pytest_reports_stage_results_without_hosted_evidence(
     output.write_text("stale report")
 
     def run(command, **kwargs):
-        assert not output.exists()
+        assert output.is_file()
         assert "--evidence-dir" not in command
         pytest_html(Path(command[-1].split("=", 1)[1]))
         if exitcode:
@@ -369,7 +530,8 @@ def test_spawn_error_produces_current_diagnostic_report(tmp_path, monkeypatch):
     assert "interpreter vanished" in output.read_text()
 
 
-def test_concurrent_reports_never_combine_other_runs_results(tmp_path, monkeypatch):
+@pytest.mark.parametrize("automatic", [False, True])
+def test_concurrent_reports_never_combine_other_runs_results(tmp_path, monkeypatch, automatic):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
@@ -385,7 +547,7 @@ def test_concurrent_reports_never_combine_other_runs_results(tmp_path, monkeypat
 
     def run(command, **kwargs):
         parent = Path(command[command.index("--evidence-dir") + 1])
-        identifier = parent.name
+        identifier = parent.parent.name if automatic else parent.name
         destination = Path(
             [arg.split("=", 1)[1] for arg in command if arg.startswith("--html=")][-1]
         )
@@ -398,15 +560,35 @@ def test_concurrent_reports_never_combine_other_runs_results(tmp_path, monkeypat
 
     def invoke():
         engine.run_hosted_tests(
-            ["python", "-m", "autospan", "test", "--", f"--html={output}"], cwd=tmp_path, env={}
+            [
+                "python",
+                "-m",
+                "autospan",
+                "test",
+                "--",
+                "--html=auto" if automatic else f"--html={output}",
+            ],
+            cwd=tmp_path,
+            env={},
+            workspace_root=tmp_path,
         )
 
     with ThreadPoolExecutor(2) as pool:
         futures = [pool.submit(invoke) for _ in range(2)]
         for future in futures:
             future.result(5)
-    (identifier,) = report_data(output)["tests"]
-    assert f"Run {identifier}." in output.read_text()
+    if automatic:
+        runs = tmp_path / "artifacts/runs"
+        run_dirs = sorted(path for path in runs.iterdir() if path.is_dir())
+        assert len(run_dirs) == 2
+        assert (runs / "latest.txt").read_text().strip() in {path.name for path in run_dirs}
+        for path in run_dirs:
+            report = path / "report.html"
+            assert set(report_data(report)["tests"]) == {path.name}
+            assert json.loads((path / "run.json").read_text())["status"] == "passed"
+    else:
+        (identifier,) = report_data(output)["tests"]
+        assert f"Run {identifier}." in output.read_text()
 
 
 @pytest.mark.parametrize("winerror", [5, 32, 33])

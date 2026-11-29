@@ -316,6 +316,8 @@ def test_editable_hardware_tests_delegate_collection_to_host(rig, monkeypatch, c
         "test",
         "--config",
         str(config),
+        "--evidence-dir",
+        str(root / "artifacts/evidence"),
         "--",
         *custom,
         "--hardware",
@@ -325,7 +327,8 @@ def test_editable_hardware_tests_delegate_collection_to_host(rig, monkeypatch, c
     assert kwargs["cwd"] == root
     with pytest.raises(catalog.WorkspaceError, match="configuration missing"):
         engine.run_tests(root, custom, config="missing.local.yaml")
-    assert len(calls) == 1
+    assert len(calls) == 2
+    assert "--collect-only" in calls[0][0]
 
 
 def test_workspace_parent_never_receives_managed_checkouts(rig):

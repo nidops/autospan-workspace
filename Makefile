@@ -4,6 +4,7 @@ else
 PYTHON ?= python3
 endif
 CONFIG ?=
+CONFIG_ARG = $(if $(strip $(CONFIG)),--config "$(CONFIG)")
 PLUGIN ?=
 PROFILE ?=
 PROFILE_ARG = $(if $(strip $(PROFILE)),--profile "$(PROFILE)")
@@ -11,7 +12,7 @@ PLUGIN_ARG = $(if $(strip $(PLUGIN)),--plugin "$(PLUGIN)")
 CONSOLE_ARGS ?=
 TEST ?=
 TEST_ARG = $(if $(strip $(TEST)),-k "$(TEST)")
-REPORT ?= artifacts/report.html
+REPORT ?= auto
 # The html entry-point name collides with Python's stdlib html module.
 # Block its autoload alias before loading the plugin by its full module name.
 REPORT_ARGS = -p metadata -p no:html -p pytest_html.plugin --html="$(REPORT)" --self-contained-html
@@ -52,12 +53,11 @@ freeze: tools
 # Plugin mode: make test PLUGIN=PLUGIN_NAME TEST_PATH=tests/unit
 # Editable mode: make test TEST_PATH=repos/PLUGIN_NAME/tests
 test:
-	@$(PYTHON) scripts/ws.py test $(PLUGIN_ARG) $(PROFILE_ARG) $(if $(strip $(CONFIG)),--config "$(CONFIG)") $(TEST_PATH) -- $(REPORT_ARGS) $(TEST_ARG) $(PYTEST_ARGS)
+	@$(PYTHON) scripts/ws.py test $(PLUGIN_ARG) $(PROFILE_ARG) $(CONFIG_ARG) $(TEST_PATH) -- $(REPORT_ARGS) $(TEST_ARG) $(PYTEST_ARGS)
 
-# The selected profile supplies config and scenarios; collection never opens devices.
-# Do NOT add -m hardware: explicit ordinary scenarios must remain selectable.
+# Hardware collection includes unmarked scenarios selected by the caller.
 hw hw-list:
-	@$(PYTHON) scripts/ws.py test $(PLUGIN_ARG) $(PROFILE_ARG) $(if $(strip $(CONFIG)),--config "$(CONFIG)") $(TEST_PATH) -- --hardware -v $(TEST_ARG) $(if $(filter hw-list,$@),--collect-only,$(REPORT_ARGS)) $(PYTEST_ARGS)
+	@$(PYTHON) scripts/ws.py test $(PLUGIN_ARG) $(PROFILE_ARG) $(CONFIG_ARG) $(TEST_PATH) -- --hardware -v $(TEST_ARG) $(if $(filter hw-list,$@),--collect-only,$(REPORT_ARGS)) $(PYTEST_ARGS)
 
 # e.g. make exec COMMAND="autospan plugins"
 exec:
@@ -65,10 +65,10 @@ exec:
 
 # e.g. make console CONFIG=bench.local.yaml CONSOLE_ARGS="--hardware --plain"
 console:
-	@$(PYTHON) scripts/ws.py console $(PLUGIN_ARG) $(PROFILE_ARG) $(if $(strip $(CONFIG)),--config "$(CONFIG)") -- $(CONSOLE_ARGS)
+	@$(PYTHON) scripts/ws.py console $(PLUGIN_ARG) $(PROFILE_ARG) $(CONFIG_ARG) -- $(CONSOLE_ARGS)
 
 plugins select: tools
-	@$(TOOLS_PY) scripts/ws.py $@ $(PLUGIN_ARG) $(if $(filter select,$@),$(PROFILE_ARG))
+	@$(TOOLS_PY) scripts/ws.py $@ $(PLUGIN_ARG) $(if $(filter select,$@),$(PROFILE_ARG) $(CONFIG_ARG))
 
 deselect: tools
 	@$(TOOLS_PY) scripts/ws.py deselect

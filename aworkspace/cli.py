@@ -17,9 +17,10 @@ MAKE_HELP = """AutoSpan Workspace
 Plugin workflow (all managed Git repositories stay inside repos/)
   cp repos.example.yaml repos.local.yaml
   make plugins                      List plugin projects
-  make select PLUGIN=NAME PROFILE=NAME  Save a plugin and optional profile
-  make deselect                     Use global editable component selection
-  make bootstrap PLUGIN=NAME        Prepare pinned plugin sources and environment
+  make select PLUGIN=NAME PROFILE=NAME CONFIG=path/to/bench.yaml
+                                    Save a plugin, optional profile, and optional bench
+  make deselect                     Clear the saved plugin, profile and bench
+  make bootstrap PLUGIN=NAME        Prepare the environment at configured Git revisions
   make doctor PLUGIN=NAME           Validate plugin installation
   make test PLUGIN=NAME             Run that plugin's own tests
   make hw-list                      Collect the saved hardware profile (no acquisition)
@@ -28,8 +29,8 @@ Plugin workflow (all managed Git repositories stay inside repos/)
   make hw TEST=case_name            Select one case, including unmarked scenarios
   make console PLUGIN=NAME          Open console using plugin-owned bench config
   make exec PLUGIN=NAME COMMAND="autospan plugins"
-  make sync PLUGIN=NAME             Fetch and prepare catalog revisions
-  make install PLUGIN=NAME          Prepare existing pinned sources (no Git fetch)
+  make sync PLUGIN=NAME             Fetch and verify catalog revisions
+  make install PLUGIN=NAME          Prepare existing checkouts (no Git fetch)
   make freeze PLUGIN=NAME           Write audit snapshot (not a lockfile)
 
 Without PLUGIN=, commands use the locally selected plugin, if one exists.
@@ -42,6 +43,8 @@ Editable development (global Kconfig selection)
   make config
   make bootstrap                    With no plugin selected: global selection
   make test                         With no plugin selected: global suites
+  make select CONFIG=path/to/bench.yaml
+                                    Bind a bench to the current plugin/profile or global workspace
 
 Workspace maintenance
   make test-workspace               Run the workspace manager tests
@@ -52,20 +55,24 @@ Workspace maintenance
 
 Options
   PLUGIN=NAME                       Plugin name or short alias from the catalog
-  CONFIG=path/to/bench.yaml         Bench configuration for test or console
+  CONFIG=path/to/bench.yaml         Save with select or override for one test/hw/console run
   PROFILE=NAME                      Save with select; override for test/hw/console
   CONSOLE_ARGS="--plain"            Additional AutoSpan console arguments
   TEST_PATH=path                    Checkout test path or hosted scenario selector
   TEST="gatt and forward"           Pytest -k name/expression filter
   PYTEST_ARGS="-q -k smoke"         Extra pytest options
-  REPORT=artifacts/report.html      Self-contained HTML report for make test/hw
+  REPORT=auto                       New report, log and metadata directory for each test run
+  REPORT=path/to/report.html        Write the HTML report at an explicit destination
   COMMAND="..."                     Command for make exec
 
 Development checkouts live in repos/<component>/.
-Pinned per-plugin worktrees live in repos/.isolated/<plugin>/.
+Selected plugins require clean checkouts at the prepared Git revisions.
+Use Git to switch revisions in existing checkouts, then rerun bootstrap.
 Per-plugin environments live in .envs/<plugin>/.
-Hardware shortcuts reuse a selected prepared profile and its bench.
-Without one, supply CONFIG=path/to/bench.yaml explicitly.
+Commands use an explicit CONFIG= first, then the bench bound to their selection,
+then the configured profile or plugin defaults where applicable.
+Relative CONFIG paths are checked at the workspace root, then the plugin
+checkout. Use an absolute path to choose a specific file.
 Hosted runs require installed scenario packages enabled by the bench configuration.
 They enable --hardware only. Firmware maintenance needs separate authorization.
 """
@@ -124,6 +131,11 @@ def main(argv: list[str] | None = None) -> None:
             sub.add_argument("--plugin", default=None)
         if cmd == "select":
             sub.add_argument("--profile", default=None)
+            sub.add_argument(
+                "--config",
+                metavar="PATH",
+                help="Bind a bench to the selected plugin/profile or editable workspace",
+            )
     commands.add_parser("preset").add_argument("profile", choices=["minimal", "ble"])
     test = commands.add_parser("test", help="Run selected suites; pytest options follow --")
     test.add_argument("--plugin", default=None)
@@ -142,6 +154,8 @@ def main(argv: list[str] | None = None) -> None:
     console.add_argument("arguments", nargs=argparse.REMAINDER)
     parsed = parser.parse_args(args)
     try:
+        if parsed.command in {"test", "console"} and parsed.config is not None:
+            plugins.validate_config_path(parsed.config)
         _delegate_to_tools(parsed.command, args)
         if parsed.command == "help":
             print(MAKE_HELP, end="")
@@ -150,10 +164,12 @@ def main(argv: list[str] | None = None) -> None:
         elif parsed.command == "plugins":
             plugins.show_plugins(ROOT)
         elif parsed.command == "select":
-            if parsed.profile is None:
-                plugins.select_plugin(ROOT, parsed.plugin)
+            if parsed.plugin is None and parsed.profile is None and parsed.config is not None:
+                plugins.select_config(ROOT, parsed.config)
             else:
-                plugins.select_plugin(ROOT, parsed.plugin, profile=parsed.profile)
+                plugins.select_plugin(
+                    ROOT, parsed.plugin, profile=parsed.profile, config=parsed.config
+                )
         elif parsed.command == "deselect":
             plugins.deselect_plugin(ROOT)
         elif parsed.command == "menuconfig":
@@ -171,7 +187,12 @@ def main(argv: list[str] | None = None) -> None:
                 engine.load_selection(ROOT, persist=True, config_path=source)
             print(f"Loaded {parsed.profile} preset")
         else:
-            plugin = parsed.plugin or plugins.selected_plugin(ROOT)
+            selection = None
+            if parsed.command in {"test", "console"}:
+                selection = plugins.read_selection(ROOT)
+                plugin = parsed.plugin or selection.get("plugin")
+            else:
+                plugin = parsed.plugin or plugins.selected_plugin(ROOT)
             if plugin:
                 if parsed.command in ("bootstrap", "sync"):
                     plugins.bootstrap(ROOT, plugin)
@@ -187,7 +208,13 @@ def main(argv: list[str] | None = None) -> None:
                 elif parsed.command == "test":
                     paths, options = _split_args(parsed.paths)
                     plugins.test(
-                        ROOT, plugin, paths, options, profile=parsed.profile, config=parsed.config
+                        ROOT,
+                        plugin,
+                        paths,
+                        options,
+                        profile=parsed.profile,
+                        config=parsed.config,
+                        selection=selection,
                     )
                 elif parsed.command == "exec":
                     plugins.exec_command(ROOT, plugin, _strip_separator(parsed.arguments))
@@ -198,6 +225,7 @@ def main(argv: list[str] | None = None) -> None:
                         parsed.config,
                         _strip_separator(parsed.arguments),
                         profile=parsed.profile,
+                        selection=selection,
                     )
             elif parsed.command in ("bootstrap", "sync"):
                 engine.bootstrap(ROOT)
@@ -215,13 +243,16 @@ def main(argv: list[str] | None = None) -> None:
                 paths, options = _split_args(parsed.paths)
                 if parsed.profile is not None:
                     raise catalog.WorkspaceError("--profile requires a selected plugin")
-                if "--hardware" in options and parsed.config is None:
+                config = (
+                    parsed.config if parsed.config is not None else plugins.bound_config(selection)
+                )
+                if "--hardware" in options and config is None:
                     raise catalog.WorkspaceError(
                         "Missing hardware bench configuration: select a prepared hardware profile "
                         "or supply CONFIG=bench.local.yaml"
                     )
-                if parsed.config is not None:
-                    engine.run_tests(ROOT, paths, options, config=parsed.config)
+                if config is not None:
+                    engine.run_tests(ROOT, paths, options, config=config)
                 else:
                     engine.run_tests(ROOT, paths, options)
             elif parsed.command == "exec":
@@ -229,7 +260,10 @@ def main(argv: list[str] | None = None) -> None:
             elif parsed.command == "console":
                 if parsed.profile is not None:
                     raise catalog.WorkspaceError("--profile requires a selected plugin")
-                if parsed.config is None:
+                config = (
+                    parsed.config if parsed.config is not None else plugins.bound_config(selection)
+                )
+                if config is None:
                     raise catalog.WorkspaceError(
                         "No plugin selected: pass --config PATH for the AutoSpan console"
                     )
@@ -241,7 +275,7 @@ def main(argv: list[str] | None = None) -> None:
                         "autospan",
                         "console",
                         "--config",
-                        parsed.config,
+                        config,
                         *_strip_separator(parsed.arguments),
                     ],
                 )

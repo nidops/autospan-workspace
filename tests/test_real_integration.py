@@ -230,13 +230,23 @@ def test_plugin_installs_pypi_companions_without_source_checkouts(tmp_path):
     (root / "requirements-tools.txt").write_text("fixture tools\n")
     origin = tmp_path / "plugin-origin"
     origin.mkdir()
-    (origin / ".gitignore").write_text("build/\n*.egg-info/\n__pycache__/\n")
     (origin / "pyproject.toml").write_text(
         '[build-system]\nrequires=["setuptools>=77"]\n'
         'build-backend="setuptools.build_meta"\n'
         '[project]\nname="autospan-pypi-probe"\nversion="0.1.0"\n'
         'dependencies=["autospan==1.0.0", "structwire==1.0.0"]\n'
         "[tool.setuptools]\npy-modules=[]\n"
+    )
+    scenarios = origin / "test suites #1"
+    scenarios.mkdir()
+    (scenarios / "pyproject.toml").write_text(
+        '[build-system]\nrequires=["setuptools>=77"]\nbuild-backend="setuptools.build_meta"\n'
+        '[project]\nname="sample-scenarios"\nversion="0.1.0"\n[tool.setuptools]\npy-modules=[]\n'
+    )
+    (origin / "autospan-workspace.yaml").write_text(
+        yaml.safe_dump(
+            {"schema": 1, "profiles": {"sample": {"scenario_packages": [scenarios.name]}}}
+        )
     )
     git(origin, "init", "-q", "-b", "main")
     git(origin, "config", "user.name", "Test")
@@ -258,10 +268,13 @@ def test_plugin_installs_pypi_companions_without_source_checkouts(tmp_path):
             }
         )
     )
+    plugins.select_plugin(root, "pypi-probe", profile="sample")
     plugins.bootstrap(root, "pypi-probe")
     assert plugins.doctor(root, "pypi-probe")
     state = plugins._read_state(root, "autospan-pypi-probe")
     assert state["selected"] == ["autospan-pypi-probe"]
+    assert state["distributions"] == ["autospan-pypi-probe", "sample-scenarios"]
+    assert len(list((Path(state["env"]) / "wheels").glob("*.whl"))) == 2
     assert not (root / "repos/autospan").exists()
     assert not (root / "repos/structwire").exists()
     script = (

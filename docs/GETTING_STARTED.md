@@ -30,9 +30,9 @@ Make or a Unix shell. For example, after selecting and bootstrapping a plugin:
 | Make shortcut | Python CLI (use `python3` on Linux/macOS) |
 | --- | --- |
 | `make console` | `python scripts/ws.py console` |
-| `make test` | `python scripts/ws.py test -- --html=artifacts/report.html --self-contained-html` |
+| `make test` | `python scripts/ws.py test -- -p metadata -p no:html -p pytest_html.plugin --html=auto --self-contained-html` |
 | `make hw-list` | `python scripts/ws.py test -- --hardware -v --collect-only` |
-| `make hw` | `python scripts/ws.py test -- --hardware -v --html=artifacts/report.html --self-contained-html` |
+| `make hw` | `python scripts/ws.py test -- --hardware -v -p metadata -p no:html -p pytest_html.plugin --html=auto --self-contained-html` |
 | `make menuconfig` | `python scripts/ws.py menuconfig` |
 
 `tools` installs the Windows curses dependency used by `menuconfig`.
@@ -72,10 +72,12 @@ python3 scripts/ws.py doctor
 python3 scripts/ws.py test -- -q
 ```
 
-`bootstrap` needs access to the selected Git repository and its dependencies.
-It installs the plugin from Git and resolves Python requirements from its
-`pyproject.toml`, normally through PyPI. AutoSpan plugins need not be published
-on PyPI. `doctor` checks source and environment consistency, not physical devices.
+`bootstrap` clones missing source repositories at their configured commits and
+checks any existing clones for the expected commit and a clean working tree.
+Use Git to change an existing checkout, then rerun `bootstrap`. Workspace
+installs the plugin from its checkout and resolves Python requirements from
+`pyproject.toml`, normally through PyPI. `doctor` verifies source and environment
+consistency. Check physical devices through the plugin's bench workflow.
 
 ## Create a plugin
 
@@ -128,20 +130,24 @@ The sample uses `autospan.yaml`. For another plugin, use its documented config:
 ```sh
 python3 scripts/ws.py exec -- python -m autospan plugins
 python3 scripts/ws.py exec -- python -m autospan plan --config autospan.yaml
-python3 scripts/ws.py test --config autospan.yaml -- -q
-python3 scripts/ws.py console --config autospan.yaml -- --plain
+python3 scripts/ws.py select --config autospan.yaml
+python3 scripts/ws.py test -- -q
+python3 scripts/ws.py console -- --plain
 ```
 
 `test` without a config runs the catalog's checkout software tests using pytest.
-With `--config`, AutoSpan collects scenarios from installed, enabled plugins.
+With a saved or explicit config, AutoSpan collects scenarios from installed,
+enabled plugins.
 A checkout merely present on disk cannot contribute installed scenarios.
-The console uses an explicit config or the plugin's optional Workspace metadata.
+The console uses the saved config or the plugin's optional Workspace metadata.
+Pass `--config PATH` on a test or console command to use a different config for
+that invocation.
 
 | Selection | Meaning |
 | --- | --- |
 | Catalog `depends` | Additional Git projects installed from their declared revisions |
 | `pyproject.toml` dependencies | Python requirements resolved by pip |
-| Workspace `select` | Project used by subsequent Workspace commands |
+| Workspace `select` | Project, profile and optional bench used by subsequent Workspace commands |
 | Installed `autospan.plugins` entry point | Plugin available to AutoSpan discovery |
 | Config `autospan.plugins` | Plugins activated for this AutoSpan run |
 | Separate scenario distribution | Must also be installed and activated to contribute tests |
@@ -174,8 +180,8 @@ then `make hw-list`, `make hw-list TEST=name`, `make hw`, or
 `make hw TEST=name` use the selected profile and managed scenario packages.
 Configure `bench.local.yaml` locally before these commands. Follow the
 [BLE bench guide](https://github.com/nidops/autospan-ble/blob/master/docs/BENCH_BRINGUP.md)
-at the selected revision. Hardware selection never silently falls back to fake
-configurations. Ordinary pinned execution ignores uncommitted developer edits.
+at the selected revision. Hardware runs require a valid bench and clean sources
+at the prepared commits.
 
 ## Preserve and diagnose state
 
@@ -185,15 +191,17 @@ configurations. Ordinary pinned execution ignores uncommitted developer edits.
 | Unknown plugin | Run `plugins`; verify `plugin: true` and the selected name |
 | Clone or fetch failure | Check repository URL, access and revision |
 | Environment not prepared | Run `bootstrap` for the selected plugin |
-| Missing bench configuration | Supply `--config` or plugin-owned metadata |
+| Missing bench configuration | Bind a bench with `select --config PATH`, pass `--config PATH` for one run, or check the plugin profile |
 | No hosted scenarios | Check installed distributions, entry points and config activation |
-| Dirty pinned worktree | Preserve edits externally; use ordinary clones for development |
+| Dirty plugin checkout | Commit or stash your edits with Git, or switch to editable mode |
+| Plugin checkout at the wrong commit | Check out the configured revision with Git, then run `bootstrap` |
 | Package/HEAD drift in editable mode | Run `install`, then `doctor` |
 
-Failed environment preparation leaves the previous environment active. Preserve
-the terminal error, local catalog and active state while diagnosing it. `status`
-shows source selection; `freeze` records source and package inventory for audit.
-It is not a portable lockfile: pip still resolves dependencies during installation.
+Failed preparation preserves the previous environment and state. Plugin runs
+still require matching checkout commits. Preserve the terminal error, local
+catalog and active state while diagnosing it. `status` shows source selection.
+`freeze` records source and package inventory for audit. Pip still resolves
+dependencies during installation.
 
 Use the [editable development workflow](ADVANCED_DEVELOPMENT.md)
 for uncommitted source changes. Previous editable environments can see changed

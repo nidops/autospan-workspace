@@ -1,8 +1,8 @@
 # Plugin environments
 
-Each selected plugin gets pinned source worktrees and a Python environment.
-For editable development in the ordinary clones, use the global Kconfig
-workflow described in the [advanced development guide](ADVANCED_DEVELOPMENT.md).
+Each selected plugin uses the Git checkouts under `repos/` and has its own
+Python environment. Use the [editable development workflow](ADVANCED_DEVELOPMENT.md)
+to develop with local edits in those checkouts.
 
 ## Ownership and source of truth
 
@@ -11,10 +11,9 @@ workflow described in the [advanced development guide](ADVANCED_DEVELOPMENT.md).
 | Git URL, requested revision, workspace path, repository dependencies | `repos.local.yaml` |
 | Python package requirements | Plugin's `pyproject.toml` |
 | Software test paths, hosted selectors, console benches, named profiles | Plugin's `autospan-workspace.yaml` |
-| Selected default plugin and profile | `.generated/active-plugin.json` (ignored) |
+| Selected plugin, profile and optional bench path | `.generated/active-plugin.json` (ignored) |
 | Resolved Git commits and environment identity | `.generated/plugins/<plugin>/state.json` |
 | Source code and Git history | `repos/<component>/` |
-| Pinned per-plugin source view | `repos/.isolated/<plugin>/<component>/<full-sha>/` |
 | Python packages for one plugin | `.envs/<plugin>/<environment>/` |
 | Hardware permissions, runtime lifecycle and evidence | AutoSpan |
 
@@ -26,44 +25,45 @@ Pip resolves AutoSpan and any other runtime dependencies from selected packages.
 Add catalog `depends` only for source repositories that should be checked out
 alongside a plugin; Python dependencies remain package-owned.
 
-All managed Git repositories and worktrees live under `repos/` inside the
-workspace. The ordinary checkouts are for developer work. The pinned worktrees
-are generated Git worktrees and must not be edited.
+Each catalog repository has one checkout under `repos/`. Use a separate
+workspace when two plugin setups need different commits of a shared dependency
+at the same time.
 
 ## Selection and preparation
 
 `plugins` lists catalog entries named `autospan-*`, except `autospan` itself.
 A catalog entry can override inference with `plugin: true` or `plugin: false`.
-`select --plugin PLUGIN_NAME --profile PROFILE_NAME` records the local default
-plugin and profile; it does not clone or install anything. Omit `--profile` to
-clear a saved profile, or use `deselect` to clear both choices. Profile names are
-validated against pinned plugin metadata during preparation. Explicit `--plugin`
-selects another project's environment without inheriting the saved profile.
+`select --plugin PLUGIN_NAME --profile PROFILE_NAME --config PATH` records the
+local plugin, profile and bench path. Profile and config are optional. Use
+`select --config PATH` to bind a bench to the current plugin and profile or to
+the editable workspace if no plugin is selected. Reselecting the same plugin and
+profile preserves the binding. Selecting a different plugin or profile, omitting
+the previously saved profile during selection, or running `deselect` clears it.
+Workspace validates profile names against the checked-out plugin metadata during
+preparation.
 
 `bootstrap --plugin PLUGIN_NAME` prepares the selected project:
 
 1. Validate the catalog and resolve the plugin plus its transitive `depends`.
-2. Fetch and pin the plugin checkout first, without moving developer checkouts.
+2. Resolve the plugin's requested commit. Clone it if missing or verify the
+   existing checkout is clean and at the resolved commit.
 3. Read its optional `revisions` overrides for declared repository dependencies.
-4. Fetch dependencies and resolve their effective revisions to full commits.
-5. Create or reuse detached worktrees under
-   `repos/.isolated/<plugin>/<component>/<full-sha>/`.
-6. Verify pinned worktrees are clean and match their expected origins/commits.
-7. Validate plugin metadata and Python package distribution/extras.
-8. Create or reuse a plugin-scoped Python environment, run `pip check`.
-9. Atomically activate that plugin's new state **last**.
+4. Resolve and verify the dependencies in the same way.
+5. Validate the plugin metadata and Python package distributions and extras.
+6. Create or reuse a plugin environment, run `pip check` and activate the
+   prepared state after all checks pass.
 
-If preparation fails, the previous plugin state remains. Already-fetched Git
-objects and newly created pinned worktrees may remain for later reuse; they do
-not alter the previous pinned sources. A workspace-wide operation lock
-serializes mutations.
+If preparation fails, the previous plugin state stays selected. Already-fetched
+Git objects and new clones may remain on disk. A workspace lock serializes
+preparation operations.
 
-`install --plugin` uses the already pinned worktrees and never fetches or
-changes their HEADs. `sync --plugin` has the same prepare-from-catalog behavior
-as plugin `bootstrap`. Neither operation alters another plugin's state.
+Plugin `sync` repeats `bootstrap`. If an existing checkout is at the wrong
+commit, use Git to move it to the configured revision, then rerun preparation.
+`install --plugin` verifies and reuses the previously prepared repository revisions.
+A fresh build may retrieve pinned Git submodules and Python dependencies.
 
-`doctor --plugin` checks catalog selection, pinned worktree origin, SHA,
-cleanliness, environment identity, readiness, distribution presence and
+`doctor --plugin` checks catalog selection, checkout origin, SHA, cleanliness,
+environment identity, readiness, distribution presence and
 `pip check`. It does not verify physical hardware availability.
 
 ## Plugin metadata
@@ -91,23 +91,28 @@ revisions:
 
 Unknown fields, duplicate YAML keys, unsafe relative paths and malformed
 profiles are rejected. For software runs, profile tests override the top-level
-test paths. Profile console config overrides the top-level bench; CLI `--config`
-overrides both. Relative explicit configs can also resolve in the ordinary
-developer checkout or workspace root for private bench settings.
+test paths. Test, hardware, and console commands first use an explicit
+`--config PATH`, then the config bound to the matching selection, then the
+applicable profile or plugin default. A relative path saved with `select` binds
+to the first existing file in the workspace root or plugin checkout, in that
+order. If the file does not exist yet, the saved path points to the workspace
+root. A one-run override uses the same search order. An absolute path identifies a specific file.
+In editable mode, relative paths resolve from the workspace root. Keep private
+config files at the workspace root or in an ignored path within the checkout.
 If metadata is absent, the catalog's `tests` paths and the conventional
 plugin-local `autospan.fake.yaml` console fallback apply. For new plugins,
 prefer explicit metadata or a `--config` override.
 
 `revisions` can override the catalog Git ref for any repository listed in
 the plugin's transitive `depends`, but cannot override the plugin's own ref or
-introduce undeclared dependencies. This enables simultaneous plugin
-projects with different revisions of shared dependencies.
+introduce undeclared dependencies. The shared dependency checkout must match
+the effective commit for the plugin being prepared.
 
 `--hardware` is mandatory when testing a `hardware: true` profile; `make hw` and
 `make hw-list` supply it. The console adds it for a selected hardware profile.
-Hardware profiles run tests through AutoSpan with the
-profile bench configuration; an explicit `--config` can select a private bench. AutoSpan remains responsible for hardware
-authorization and runtime safety.
+Hardware profiles run tests through AutoSpan with the effective bench
+configuration. AutoSpan remains responsible for hardware authorization and
+runtime safety.
 
 Hosted runs collect scenarios contributed by installed plugins selected in the
 bench configuration. A selected Workspace project, an installed AutoSpan entry
@@ -116,7 +121,7 @@ point and a plugin enabled by `autospan.plugins` are separate choices. Catalog
 requirements still belong in `pyproject.toml`.
 
 A profile may declare `scenario_packages: [tests]` to install a separately
-packaged scenario distribution from a subdirectory of the pinned plugin checkout.
+packaged scenario distribution from a subdirectory of the plugin checkout.
 Workspace installs that distribution into the same managed environment and includes
 its packaging metadata and identity in the environment fingerprint. Set
 `plugins: [example, example-acceptance]` in the profile when both registered plugin
@@ -134,7 +139,8 @@ collection boundaries.
 
 ```text
 python scripts/ws.py plugins
-python scripts/ws.py select --plugin PLUGIN_NAME --profile PROFILE_NAME
+python scripts/ws.py select --plugin PLUGIN_NAME --profile PROFILE_NAME --config PATH
+python scripts/ws.py select --config PATH
 python scripts/ws.py deselect
 python scripts/ws.py bootstrap --plugin PLUGIN_NAME
 python scripts/ws.py install --plugin PLUGIN_NAME
@@ -154,9 +160,9 @@ The `Makefile` forwards `PLUGIN=`, `PROFILE=`, `CONFIG=`, `TEST_PATH=`,
 `PYTEST_ARGS=`, `CONSOLE_ARGS=` and `COMMAND=` to the Python CLI. `TEST=` adds a
 pytest `-k` filter. `make hw` collects the selected scenarios before enabling their
 execution; `make hw-list` performs the same selection with `--collect-only`.
-Both reuse the selected, prepared profile's bench by default. Explicit
-`CONFIG=` and `PROFILE=` overrides remain available. Without a valid hardware
-profile or explicit bench, hardware commands fail before execution. `hw-list`
+Both reuse a saved bench or the prepared profile's bench by default. Use
+`CONFIG=PATH` to override the bench for one invocation. Hardware commands
+require a valid bench and fail before execution if it is missing. `hw-list`
 collects the same scenario selection as `hw`, without opening devices. A provided
 `TEST=` selector also sees unmarked scenarios because no implicit `-m hardware`
 filter is applied. Destructive/maintenance operations remain separately gated.
@@ -164,17 +170,27 @@ Hosted tests load fixtures from the installed scenario packages.
 `--plugin` must
 appear before any positional test path or the `--` separator.
 
+`make test` and `make hw` write automatic reports to the workspace's
+`artifacts/runs/`. A relative `REPORT=` destination resolves from the executing
+checkout. Use an absolute path under the workspace's `artifacts/` for an
+explicit report outside the checkout. Explicit hosted runs leave evidence under
+`artifacts/evidence/` at the workspace root. `hw-list` writes its collection evidence
+under `artifacts/collections/`. An automatic hardware run keeps preflight
+evidence in its own `collection/` directory and both phases share `run.log`.
+The HTML report links to the run record, log, and collection diagnostics.
+A failed preflight records the collection exit code and stops execution.
+
 ## Execution boundaries
 
-Pinned worktrees and their environments contain committed source. To run local
-edits, use the [editable development guide](ADVANCED_DEVELOPMENT.md). Do not edit generated
-worktrees or install packages into a prepared environment by hand.
+Plugin commands require clean checkouts at the prepared commits. For uncommitted
+edits, use the [editable development workflow](ADVANCED_DEVELOPMENT.md). While a
+plugin run is active, keep the source checkouts at those commits.
 
-Pip resolves transitive dependencies at installation. Source snapshots do not
-provide a portable dependency lock. Unused environments and worktrees are retained;
-Git worktrees must be removed with Git's worktree commands when no active state
-references them.
+Pip resolves transitive dependencies at installation. `freeze` records a package
+inventory and the source commits. After upgrading from managed worktrees, rerun
+`bootstrap` from the required checkouts under `repos/`. Workspace leaves existing
+worktrees and environments on disk.
 
 A workspace lock serializes preparation operations. Test executions are not
-serialized across processes: run one physical owner per bench. Local bench
-configuration is supplied explicitly and remains outside tracked source.
+serialized across processes: run one physical owner per bench. Private bench
+configuration stays outside tracked source.

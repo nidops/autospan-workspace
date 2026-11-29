@@ -1,4 +1,4 @@
-"""Offline integration checks for plugin-scoped worktrees and environments."""
+"""Offline integration checks for plugin checkout and environment preparation."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ def origin(root: Path, name: str, *, manifest: bool = False) -> Path:
     git(path, "config", "user.name", "Test")
     git(path, "config", "user.email", "test@example.invalid")
     (path / "README.md").write_text(name)
+    (path / ".gitignore").write_text("*.local.yaml\n")
     (path / "pyproject.toml").write_text(
         f'[project]\nname = "{name}"\nversion = "0.0.1"\n[project.optional-dependencies]\ntest=[]\n'
     )
@@ -51,7 +52,7 @@ def lab(tmp_path, monkeypatch):
     (root / "requirements-tools.txt").write_text("fixture tools\n")
     core = origin(tmp_path, "autospan")
     ble = origin(tmp_path, "autospan-ble", manifest=True)
-    enterprise = origin(tmp_path, "autospan-enterprise-x")
+    sample = origin(tmp_path, "autospan-sample")
     doc = {
         "schema": 1,
         "repositories": {
@@ -67,11 +68,11 @@ def lab(tmp_path, monkeypatch):
                 "python": {"distribution": "autospan-ble"},
                 "tests": ["tests"],
             },
-            "autospan-enterprise-x": {
-                "url": str(enterprise),
+            "autospan-sample": {
+                "url": str(sample),
                 "revision": "main",
                 "depends": ["autospan"],
-                "python": {"distribution": "autospan-enterprise-x"},
+                "python": {"distribution": "autospan-sample"},
                 "tests": ["tests"],
             },
         },
@@ -95,7 +96,7 @@ def lab(tmp_path, monkeypatch):
 def test_discover_plugin_aliases_and_dependency_closure(lab):
     root, _, _ = lab
     doc = plugins.read_catalog(root)
-    assert plugins.plugin_names(doc) == ["autospan-ble", "autospan-enterprise-x"]
+    assert plugins.plugin_names(doc) == ["autospan-ble", "autospan-sample"]
     assert plugins.resolve_plugin(doc, "ble") == "autospan-ble"
     assert [p["name"] for p in plugins.plugin_sources(doc, "autospan-ble")] == [
         "autospan",
@@ -110,7 +111,7 @@ def test_plugin_catalog_can_mark_custom_name(lab):
     doc["repositories"]["autospan-ble"]["plugin"] = False
     doc["repositories"]["autospan"]["plugin"] = True
     (root / "repos.local.yaml").write_text(yaml.safe_dump(doc))
-    assert plugins.plugin_names(plugins.read_catalog(root)) == ["autospan", "autospan-enterprise-x"]
+    assert plugins.plugin_names(plugins.read_catalog(root)) == ["autospan", "autospan-sample"]
 
 
 def test_plugin_bootstrap_keeps_all_repos_inside_workspace_and_separate_envs(lab):
@@ -121,64 +122,64 @@ def test_plugin_bootstrap_keeps_all_repos_inside_workspace_and_separate_envs(lab
     assert ble["env"].startswith(str(root / ".envs" / "autospan-ble"))
     assert (root / "repos/autospan/.git").is_dir()
     assert (root / "repos/autospan-ble/.git").is_dir()
-    assert (root / ble["checkouts"]["autospan-ble"] / ".git").exists()
+    assert ble["checkouts"] == {
+        name: str(Path("repos") / name) for name in ("autospan", "autospan-ble")
+    }
+    assert not (root / "repos/.isolated").exists()
     assert plugins.doctor(root, "ble")
 
-    plugins.bootstrap(root, "enterprise-x")
-    enterprise = json.loads(plugins.state_path(root, "autospan-enterprise-x").read_text())
-    assert enterprise["selected"] == ["autospan", "autospan-enterprise-x"]
-    assert enterprise["env"] != ble["env"]
+    plugins.bootstrap(root, "sample")
+    sample = json.loads(plugins.state_path(root, "autospan-sample").read_text())
+    assert sample["selected"] == ["autospan", "autospan-sample"]
+    assert sample["env"] != ble["env"]
     assert plugins.doctor(root, "ble")
-    assert plugins.doctor(root, "enterprise-x")
+    assert plugins.doctor(root, "sample")
     assert calls == [
         ("autospan-ble", ["autospan", "autospan-ble"]),
-        ("autospan-enterprise-x", ["autospan", "autospan-enterprise-x"]),
+        ("autospan-sample", ["autospan", "autospan-sample"]),
     ]
     assert not (root.parent / "autospan").exists()
 
 
-def test_bootstrap_does_not_move_dirty_developer_checkout(lab):
-    root, doc, _ = lab
-    plugins.bootstrap(root, "ble")
-    developer = root / "repos" / "autospan"
-    old_head = engine.git_head(developer)
-    (developer / "README.md").write_text("uncommitted developer work")
-    upstream = Path(doc["repositories"]["autospan"]["url"])
-    (upstream / "README.md").write_text("upstream update")
-    git(upstream, "add", ".")
-    git(upstream, "commit", "-qm", "upstream update")
-    plugins.bootstrap(root, "enterprise-x")
-    assert engine.git_head(developer) == old_head
-    assert (developer / "README.md").read_text() == "uncommitted developer work"
-    assert plugins.doctor(root, "ble")
-    assert plugins.doctor(root, "enterprise-x")
-    assert (
-        plugins._read_state(root, "autospan-ble")["heads"]["autospan"]
-        != plugins._read_state(root, "autospan-enterprise-x")["heads"]["autospan"]
-    )
-
-
-def test_plugin_install_never_fetches_and_refuses_tampered_worktree(lab, monkeypatch):
+def test_bootstrap_and_run_refuse_dirty_checkout_without_changing_files(lab):
     root, _, _ = lab
     plugins.bootstrap(root, "ble")
-    monkeypatch.setattr(plugins, "_resolve_heads", lambda *_: pytest.fail("unexpected fetch"))
+    checkout = root / "repos/autospan"
+    git(checkout, "switch", "-c", "developer")
+    head = engine.git_head(checkout)
+    note = checkout / "README.md"
+    note.write_text("uncommitted developer work")
+
+    with pytest.raises(catalog.WorkspaceError, match="uncommitted|dirty"):
+        plugins.bootstrap(root, "sample")
+    with pytest.raises(catalog.WorkspaceError, match="uncommitted|dirty"):
+        plugins.test(root, "ble", [], [])
+    assert engine.git_head(checkout) == head
+    assert git(checkout, "branch", "--show-current") == "developer"
+    assert note.read_text() == "uncommitted developer work"
+    git(checkout, "restore", "README.md")
+    git(checkout, "config", "status.showUntrackedFiles", "no")
+    (checkout / "extra_test.py").write_text("def test_extra(): pass\n")
+    assert not plugins.doctor(root, "ble")
+
+
+def test_plugin_install_never_fetches_and_refuses_checkout_changes(lab, monkeypatch):
+    root, _, _ = lab
+    plugins.bootstrap(root, "ble")
+    monkeypatch.setattr(engine, "fetch_revision", lambda *_: pytest.fail("unexpected fetch"))
     plugins.install(root, "ble")
     state = plugins._read_state(root, "autospan-ble")
-    pinned = root / state["checkouts"]["autospan-ble"]
-    (pinned / "README.md").write_text("changed")
+    checkout = root / state["checkouts"]["autospan-ble"]
+    (checkout / "README.md").write_text("changed")
     assert not plugins.doctor(root, "ble")
-    with pytest.raises(catalog.WorkspaceError, match="dirty"):
+    with pytest.raises(catalog.WorkspaceError, match="uncommitted|dirty"):
         plugins.install(root, "ble")
 
 
 def test_plugin_failed_install_does_not_activate_failed_state(lab, monkeypatch):
-    root, doc, _ = lab
+    root, _, _ = lab
     plugins.bootstrap(root, "ble")
     previous = plugins._read_state(root, "autospan-ble")
-    source = Path(doc["repositories"]["autospan-ble"]["url"])
-    (source / "README.md").write_text("new version")
-    git(source, "add", ".")
-    git(source, "commit", "-qm", "new version")
 
     def fail(*_args, **_kwargs):
         raise catalog.WorkspaceError("pip failure")
@@ -187,12 +188,7 @@ def test_plugin_failed_install_does_not_activate_failed_state(lab, monkeypatch):
     with pytest.raises(catalog.WorkspaceError, match="pip failure"):
         plugins.bootstrap(root, "ble")
     assert plugins._read_state(root, "autospan-ble") == previous
-    assert plugins._state_checkouts(
-        root,
-        "autospan-ble",
-        plugins.plugin_sources(plugins.read_catalog(root), "autospan-ble"),
-        previous,
-    )
+    assert plugins.doctor(root, "ble")
 
 
 def test_plugin_manifest_drives_tests_and_console(lab, monkeypatch):
@@ -234,9 +230,57 @@ def test_plugin_selection_persists_without_mutating_environments(lab):
     plugins.select_plugin(root, "ble")
     assert plugins.selected_plugin(root) == "autospan-ble"
     assert not (root / ".envs").exists()
-    plugins.select_plugin(root, "enterprise-x")
-    assert plugins.selected_plugin(root) == "autospan-enterprise-x"
+    plugins.select_plugin(root, "sample")
+    assert plugins.selected_plugin(root) == "autospan-sample"
     assert not (root / "repos").exists()
+
+
+def test_selected_bench_is_reused_and_overrides_are_temporary(lab, monkeypatch):
+    root, _, _ = lab
+    saved = root / "saved bench.local.yaml"
+    override = root / "other.local.yaml"
+    for bench in (saved, override):
+        bench.write_text("components: {}\n")
+    monkeypatch.setattr(cli, "ROOT", root)
+    cli.main(["select", "--plugin", "ble", "--profile", "fake", "--config", saved.name])
+    cli.main(["select", "--plugin", "ble", "--profile", "fake"])
+    plugins.bootstrap(root, "ble")
+
+    calls = []
+    monkeypatch.setattr(engine, "run_hosted_tests", lambda args, **kw: calls.append(args))
+    run = engine.run
+
+    def record_console(args, **kw):
+        if args[1:4] == ["-m", "autospan", "console"]:
+            calls.append(args)
+            return ""
+        return run(args, **kw)
+
+    monkeypatch.setattr(engine, "run", record_console)
+    cli.main(["test"])
+    cli.main(["test", "--config", override.name])
+    cli.main(["test", "--", "--hardware", "--collect-only"])
+    cli.main(["console"])
+    cli.main(["console", "--config", override.name])
+    cli.main(["console", "--profile", "hardware"])
+    assert [args[args.index("--config") + 1] for args in calls[:-1]] == [
+        str(saved),
+        str(override),
+        str(saved),
+        str(saved),
+        str(override),
+    ]
+    assert Path(calls[-1][calls[-1].index("--config") + 1]).parts[-2:] == (
+        "bench",
+        "hardware.yaml",
+    )
+    assert plugins.selected_config(root, "ble", "fake") == str(saved)
+    assert plugins.selected_config(root, "sample", "fake") is None
+
+    cli.main(["select", "--config", override.name])
+    assert plugins.selected_profile(root, "ble") == "fake"
+    cli.main(["console"])
+    assert calls[-1][calls[-1].index("--config") + 1] == str(override)
 
 
 def test_plugin_symlink_root_rejected(lab):
@@ -255,9 +299,9 @@ def test_cli_explicit_plugin_overrides_default(lab, monkeypatch):
     plugins.select_plugin(root, "ble")
     seen = []
     monkeypatch.setattr(plugins, "bootstrap", lambda root, name: seen.append(name))
-    cli.main(["bootstrap", "--plugin", "enterprise-x"])
+    cli.main(["bootstrap", "--plugin", "sample"])
     cli.main(["bootstrap"])
-    assert seen == ["enterprise-x", "autospan-ble"]
+    assert seen == ["sample", "autospan-ble"]
 
 
 def test_manifest_validation_rejects_unsafe_paths(lab):
@@ -344,7 +388,7 @@ def test_make_forwards_plugin_and_profile(tmp_path):
         "no:html",
         "-p",
         "pytest_html.plugin",
-        "--html=artifacts/report.html",
+        "--html=auto",
         "--self-contained-html",
         "-q",
     ]
@@ -370,7 +414,7 @@ def test_console_accepts_explicit_local_developer_bench(lab, monkeypatch):
     assert plugins.doctor(root, "ble")
 
 
-def test_two_plugins_pin_different_core_commits_from_same_catalog(lab):
+def test_different_plugin_pins_require_an_explicit_checkout_change(lab):
     root, doc, _ = lab
     core = Path(doc["repositories"]["autospan"]["url"])
     old_sha = git(core, "rev-parse", "HEAD")
@@ -386,14 +430,44 @@ def test_two_plugins_pin_different_core_commits_from_same_catalog(lab):
     git(ble, "commit", "-qm", "pin core v1 for BLE")
 
     plugins.bootstrap(root, "ble")
-    plugins.bootstrap(root, "enterprise-x")
     ble_state = plugins._read_state(root, "autospan-ble")
-    enterprise_state = plugins._read_state(root, "autospan-enterprise-x")
-    assert ble_state["heads"]["autospan"] == old_sha
-    assert enterprise_state["heads"]["autospan"] == new_sha
+    checkout = root / "repos/autospan"
+    git(checkout, "switch", "-c", "keep-v1")
+    with pytest.raises(catalog.WorkspaceError, match=new_sha):
+        plugins.bootstrap(root, "sample")
+    assert engine.git_head(checkout) == old_sha
+    assert git(checkout, "branch", "--show-current") == "keep-v1"
     assert plugins.doctor(root, "ble")
-    assert plugins.doctor(root, "enterprise-x")
-    assert (root / "repos/autospan/README.md").read_text() == "core v2"
+    assert not plugins.state_path(root, "autospan-sample").exists()
+
+    git(checkout, "switch", "--detach", new_sha)
+    assert not plugins.doctor(root, "ble")
+    plugins.bootstrap(root, "sample")
+    sample_state = plugins._read_state(root, "autospan-sample")
+    assert ble_state["heads"]["autospan"] == old_sha
+    assert sample_state["heads"]["autospan"] == new_sha
+    assert plugins.doctor(root, "sample")
+    assert (checkout / "README.md").read_text() == "core v2"
+
+
+def test_bootstrap_replaces_old_state_without_deleting_old_worktrees(lab):
+    root, _, _ = lab
+    plugins.bootstrap(root, "ble")
+    state_path = plugins.state_path(root, "autospan-ble")
+    old = json.loads(state_path.read_text())
+    old["schema"] = 1
+    stale_checkout = (
+        root / "repos/.isolated/autospan-ble/autospan-ble" / old["heads"]["autospan-ble"]
+    )
+    stale_checkout.mkdir(parents=True)
+    (stale_checkout / "keep.txt").write_text("old checkout")
+    old["checkouts"]["autospan-ble"] = stale_checkout.relative_to(root).as_posix()
+    engine.atomic_json(state_path, old)
+
+    assert not plugins.doctor(root, "ble")
+    plugins.bootstrap(root, "ble")
+    assert plugins.doctor(root, "ble")
+    assert (stale_checkout / "keep.txt").read_text() == "old checkout"
 
 
 def test_plugin_revision_override_must_reference_dependency(lab):
@@ -425,9 +499,9 @@ def test_configured_tests_use_host_and_private_workspace_config(
 ):
     root, _, _ = lab
     plugins.bootstrap(root, "ble")
-    env, checkout, manifest = plugins.active(root, "ble")
+    _, checkout, manifest = plugins.active(root, "ble")
     manifest["tests"] = checkout_suites
-    monkeypatch.setattr(plugins, "active", lambda *_: (env, checkout, manifest))
+    monkeypatch.setattr(plugins, "_load_manifest", lambda path: manifest)
     config = root / "bench.local.yaml"
     config.write_text("autospan: {}\n")
     calls = []
@@ -447,9 +521,8 @@ def test_configured_tests_use_host_and_private_workspace_config(
         "--hardware",
         "-q",
     ]
-    assert kwargs["cwd"].is_relative_to(root / "repos/.isolated")
-    assert len(calls) == 2
-    assert calls[0] == ([*args, "--collect-only"], kwargs)
+    assert kwargs["cwd"] == root / "repos/autospan-ble"
+    assert len(calls) == 1
     calls.clear()
     with pytest.raises(catalog.WorkspaceError, match="configuration missing"):
         plugins.test(root, "ble", [], [], config="missing.local.yaml")

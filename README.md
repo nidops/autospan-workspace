@@ -45,12 +45,14 @@ python3 scripts/ws.py doctor
 python3 scripts/ws.py test -- -q
 ```
 
-`select` stores the plugin and profile once. `bootstrap` prepares their complete
-pinned environment, including the profile's separately packaged scenario projects.
-Routine `make hw-list`, `make hw`, `make test` and `make console` reuse this context.
-Use `PLUGIN=`, `PROFILE=` or `CONFIG=` only to explicitly override a saved choice.
-Pinned execution uses committed Git revisions; uncommitted ordinary-clone changes
-are deliberately invisible.
+`select` stores the plugin and profile. Add `--config bench.local.yaml` to
+bind a bench, or run `make select CONFIG=bench.local.yaml` to bind it to the
+current selection. `bootstrap` prepares the plugin environment, including the
+profile's separately packaged scenario projects. Routine `make hw-list`,
+`make hw`, `make test` and `make console` reuse the saved context. For a one-run
+override, pass `CONFIG=other.local.yaml` to the command you want to run.
+Plugin commands require clean checkouts at the prepared commits. Use Git to
+change the checked-out revisions.
 Pip resolves Python dependencies from the plugin's package metadata. Catalog
 `depends` entries select additional source repositories to include in that environment.
 
@@ -65,16 +67,17 @@ without BLE. Workspace manages that source; AutoSpan supplies the scaffold.
 
 A selected plugin supplies its own test paths and, optionally, a
 `autospan-workspace.yaml` with console configuration and named profiles.
-`make test` runs the checkout's configured software tests. With `CONFIG=`, it
-runs scenarios contributed by installed plugins through AutoSpan. `make console`
-starts the AutoSpan console. Without a selected plugin, console use requires
-an explicit `CONFIG=` and an environment with AutoSpan installed.
+`make test` runs the checkout's configured software tests by default. A saved
+or explicit bench config routes tests through AutoSpan to scenarios contributed
+by installed plugins. `make console` starts the AutoSpan console. In editable
+mode, bind a bench with `make select CONFIG=bench.local.yaml` or pass one on the
+console command. The editable environment must contain AutoSpan.
 
 Select and prepare a plugin-owned hardware profile once, with its private bench
 configuration in `bench.local.yaml`:
 
 ```sh
-make select PLUGIN=PLUGIN_NAME PROFILE=lab
+make select PLUGIN=PLUGIN_NAME PROFILE=lab CONFIG=bench.local.yaml
 make bootstrap
 make doctor
 make hw-list
@@ -83,8 +86,8 @@ make hw
 make hw TEST=example_case
 ```
 
-If no selected profile supplies a bench, pass `CONFIG=...` explicitly.
-Missing hardware configuration fails before executing tests; no fake fallback.
+If the profile already points to your bench file, omit `CONFIG=` during
+selection. Hardware commands require a valid bench before executing tests.
 
 `hw-list` only collects. `hw` forwards `--hardware` without imposing a marker filter;
 explicitly selected ordinary scenarios are not silently excluded.
@@ -97,23 +100,28 @@ the console. Select and bootstrap again when changing scenario package sets.
 `TEST_PATH=` selects tests within those installed scenarios for hosted runs.
 `TEST=` uses pytest `-k`; `PYTEST_ARGS=` forwards pytest options.
 
-`make test` and `make hw` request a self-contained HTML summary at
-`artifacts/report.html` in the executing checkout. Hosted runs enrich this
-report with finalized AutoSpan step evidence and artifact links. Set `REPORT=`
-to retain a report at another location. The HTML can be moved independently,
-but evidence links require the referenced files to accompany it.
-A collection-only command does not replace the previous HTML report.
-The final report is printed as a clickable `file://` URI after evidence is finalized.
+`make test` and `make hw` save each test session under `artifacts/runs/`
+at the workspace root. Each run has a self-contained `report.html`, live
+test output in `run.log` and a `run.json` record with the outcome and source
+revisions. If a log write fails, `run.json` records the error in `log_error`.
+Hosted runs keep finalized AutoSpan evidence alongside the HTML. Hardware
+runs include the initial collection in `collection/` and its output in `run.log`.
+`artifacts/runs/latest.txt` names the most recently published run, including
+failed preflights. Hosted collection-only sessions store their evidence under
+`artifacts/collections/` and preserve the latest execution report.
+An explicit relative `REPORT=path/to/report.html` resolves from the executing
+checkout. Use an absolute path under the workspace's `artifacts/` to keep a
+plugin checkout clean. Keep the evidence directory with the HTML to preserve
+artifact links.
 
 See [plugin workflow](docs/PLUGIN_WORKFLOW.md) for the command interface,
-[architecture](docs/ARCHITECTURE.md) for source isolation, and
+[architecture](docs/ARCHITECTURE.md) for checkout behavior, and
 [security reporting](SECURITY.md) for responsible vulnerability disclosure.
 
 ## Sources and environments
 
 ```text
-repos/                      Independent Git clones for development
-repos/.isolated/<plugin>/    Detached worktrees pinned to resolved commits
+repos/                      One Git checkout per catalog repository
 .envs/<plugin>/              Installed plugin environments
 .generated/plugins/         Active state and optional source snapshots
 .tools/                     Workspace tooling
@@ -121,23 +129,28 @@ repos.local.yaml            Private repository catalog
 *.local.yaml                Private bench configuration
 ```
 
-Plugin commands use pinned worktrees, preserving edits and branches in the ordinary
-clones. `sync` fetches the configured revisions and prepares a replacement environment;
-`install` reuses the already pinned sources without fetching. Failed preparation
-leaves the previous environment active. `doctor` rejects modified pinned worktrees.
+In plugin mode, `bootstrap` and `sync` check out the configured revisions in
+missing clones and verify existing clones are clean and at the requested commits.
+Workspace builds pinned packages from clean copies of their recorded Git commits.
+The environment keeps the installed project wheels under `wheels/`.
+Use Git to update an existing clone, then rerun `bootstrap` or `sync`. `install`
+uses the already prepared commits. `doctor` checks the source
+commits and the environment together. Use separate workspaces when you need
+different revisions of the same repo at the same time.
 
 Use full commit hashes in the local catalog for repeatable source selection.
 `make freeze` records source hashes and installed packages; it is an inventory,
 not a portable dependency lock. Pip still resolves Python dependencies at installation.
 To return to the same sources and inspect what was installed, see
 [recording and repeating a run](docs/REPRODUCING_RUNS.md).
-Unused environments and worktrees are retained.
+After upgrading from a release with managed worktrees, check out the desired
+revisions in `repos/` and rerun `bootstrap`. Workspace leaves the old worktrees
+on disk.
 
 ## Advanced editable development
 
-Pinned environments execute committed Git revisions, not local uncommitted edits.
-Use the [advanced development guide](docs/ADVANCED_DEVELOPMENT.md) for the
-optional ordinary-clone and Kconfig workflow.
+Use the [advanced development guide](docs/ADVANCED_DEVELOPMENT.md) to install
+from the same checkouts with local edits enabled.
 
 ## Example: BLE
 
