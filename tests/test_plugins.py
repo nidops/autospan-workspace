@@ -394,6 +394,30 @@ def test_make_forwards_plugin_and_profile(tmp_path):
     ]
 
 
+def test_console_evidence_lives_at_workspace_root(lab, monkeypatch):
+    root, _, _ = lab
+    plugins.bootstrap(root, "ble")
+    observed = []
+    original_run = engine.run
+
+    def record(args, **kwargs):
+        if args[1:4] == ["-m", "autospan", "console"]:
+            observed.append((args, kwargs))
+            return ""
+        return original_run(args, **kwargs)
+
+    monkeypatch.setattr(engine, "run", record)
+    plugins.console(root, "ble", None, ["--plain"])
+    args, kwargs = observed[-1]
+    path = Path(args[args.index("--evidence-dir") + 1])
+    assert path.is_dir()
+    assert path.is_relative_to(root / "artifacts/sessions")
+    assert not path.is_relative_to(kwargs["cwd"])
+    record = json.loads((path.parent / "session.json").read_text())
+    assert record["status"] == "completed"
+    assert record["source_revisions"]
+
+
 def test_console_accepts_explicit_local_developer_bench(lab, monkeypatch):
     root, _, _ = lab
     plugins.bootstrap(root, "ble")

@@ -267,18 +267,7 @@ def main(argv: list[str] | None = None) -> None:
                     raise catalog.WorkspaceError(
                         "No plugin selected: pass --config PATH for the AutoSpan console"
                     )
-                engine.run_command(
-                    ROOT,
-                    [
-                        "python",
-                        "-m",
-                        "autospan",
-                        "console",
-                        "--config",
-                        config,
-                        *_strip_separator(parsed.arguments),
-                    ],
-                )
+                engine.workspace_console(ROOT, config, _strip_separator(parsed.arguments))
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except (catalog.WorkspaceError, subprocess.CalledProcessError, OSError) as exc:

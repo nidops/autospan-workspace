@@ -995,6 +995,51 @@ def _record_test_run(
             print(message, file=sys.stderr, flush=True)
 
 
+@contextmanager
+def console_session(root: Path, info: dict[str, Any], *, config: Path) -> Iterator[Path]:
+    """Allocate a console evidence root without changing the execution checkout."""
+    started = datetime.now(UTC)
+    directory = artifacts_root(root) / "sessions" / f"{started:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+    evidence = directory / "evidence"
+    evidence.mkdir(parents=True)
+    metadata = {
+        "schema": 1,
+        "frontend": "console",
+        "project": info.get("project", "workspace"),
+        "mode": info.get("mode", "pinned"),
+        "profile": info.get("profile"),
+        "source_revisions": info.get("source_revisions", {}),
+        "started_at": started.isoformat(),
+        "status": "running",
+        "evidence": "evidence",
+    }
+    failure = None
+    try:
+        with config.open("rb") as stream:
+            metadata["config_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        atomic_json(directory / "session.json", metadata)
+        print(f"Workspace console session: {directory.as_uri()}", flush=True)
+        yield evidence
+    except BaseException as exc:
+        failure = exc
+        metadata["status"] = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
+        metadata["error_type"] = type(exc).__name__
+        if isinstance(exc, subprocess.CalledProcessError):
+            metadata["exit_code"] = exc.returncode
+        raise
+    else:
+        metadata["status"] = "completed"
+        metadata["exit_code"] = 0
+    finally:
+        metadata["finished_at"] = datetime.now(UTC).isoformat()
+        try:
+            atomic_json(directory / "session.json", metadata)
+        except OSError:
+            if failure is None:
+                raise
+            print(f"Cannot finalize session {directory}", file=sys.stderr, flush=True)
+
+
 def _write_test_report(
     command: _TestCommand,
     output: Path,
@@ -1263,6 +1308,40 @@ def run_command(root: Path, arguments: list[str]) -> None:
     # different PATH is passed to the child. Resolve before spawning the command.
     executable = shutil.which(arguments[0], path=process_env["PATH"])
     run([executable or arguments[0], *arguments[1:]], cwd=root, env=process_env)
+
+
+def workspace_console(root: Path, config: str, arguments: list[str]) -> None:
+    state = _active_state(root)
+    info = {
+        "project": "workspace",
+        "mode": "editable",
+        "source_revisions": state["heads"],
+    }
+    run_console(root, Path(state["env"]), root, root / config, arguments, info)
+
+
+def run_console(
+    root: Path, env: Path, checkout: Path, config: Path, arguments: list[str], info: dict
+) -> None:
+    for option in ("--config", "--evidence-dir"):
+        if any(arg == option or arg.startswith(option + "=") for arg in arguments):
+            raise catalog.WorkspaceError(f"Workspace owns console option {option}")
+    with console_session(root, info, config=config) as evidence:
+        run(
+            [
+                str(python_path(env)),
+                "-m",
+                "autospan",
+                "console",
+                "--evidence-dir",
+                str(evidence),
+                "--config",
+                str(config),
+                *arguments,
+            ],
+            cwd=checkout,
+            env=execution_environment(env),
+        )
 
 
 def execution_environment(env_dir: Path) -> dict[str, str]:

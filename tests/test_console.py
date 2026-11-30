@@ -44,15 +44,19 @@ def test_console_runs_autospan_as_an_active_environment_module(
 ):
     monkeypatch.setattr(cli, "ROOT", tmp_path)
     calls = []
-    monkeypatch.setattr(cli.engine, "run_command", lambda root, args: calls.append((root, args)))
+    monkeypatch.setattr(
+        cli.engine,
+        "workspace_console",
+        lambda root, config, args: calls.append((root, ["--config", config, *args])),
+    )
     cli.main(arguments)
-    assert calls == [(tmp_path, ["python", "-m", "autospan", "console", *forwarded])]
+    assert calls == [(tmp_path, forwarded)]
 
 
 def test_global_console_without_config_fails_before_dispatch(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "ROOT", tmp_path)
     calls = []
-    monkeypatch.setattr(cli.engine, "run_command", lambda *args: calls.append(args))
+    monkeypatch.setattr(cli.engine, "workspace_console", lambda *args: calls.append(args))
     with pytest.raises(SystemExit) as exc:
         cli.main(["console"])
     assert exc.value.code == 1
@@ -75,7 +79,7 @@ def test_cli_rejects_empty_explicit_bench(tmp_path, monkeypatch, capsys, command
     monkeypatch.setattr(cli, "ROOT", tmp_path)
     monkeypatch.setattr(cli.engine, "run_tests", lambda *a, **kw: pytest.fail("dispatched tests"))
     monkeypatch.setattr(
-        cli.engine, "run_command", lambda *a, **kw: pytest.fail("dispatched console")
+        cli.engine, "workspace_console", lambda *a, **kw: pytest.fail("dispatched console")
     )
     with pytest.raises(SystemExit) as exc:
         cli.main([command, "--config", "", "--", "--hardware"])
@@ -88,7 +92,7 @@ def test_cli_can_bind_a_bench_to_the_editable_workspace(tmp_path, monkeypatch, c
     calls = []
     monkeypatch.setattr(cli.engine, "run_tests", lambda *a, **kw: calls.append(kw["config"]))
     monkeypatch.setattr(
-        cli.engine, "run_command", lambda root, args: calls.append(args[args.index("--config") + 1])
+        cli.engine, "workspace_console", lambda root, config, args: calls.append(config)
     )
 
     cli.main(["select", "--config", "saved bench.local.yaml"])

@@ -108,6 +108,9 @@ Run directories use a compact UTC timestamp and random ID. To shorten paths on
 Windows, set `AUTOSPAN_ARTIFACTS_ROOT` to an absolute path such as `C:\as-artifacts`.
 Hosted runs keep finalized AutoSpan evidence alongside the HTML. Hardware
 runs include the initial collection in `collection/` and its output in `run.log`.
+`artifacts/sessions/` holds console evidence and session metadata; interactive
+console execution continues from the selected project checkout. Workspace
+passes an absolute evidence root, preserving project-relative resource paths.
 `artifacts/runs/latest.txt` names the most recently published run, including
 failed preflights. Hosted collection-only sessions store their evidence under
 `artifacts/collections/` and preserve the latest execution report.

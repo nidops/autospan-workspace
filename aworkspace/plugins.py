@@ -856,20 +856,14 @@ def console(
         config,
         require_explicit="--hardware" in arguments,
     )
-    process_env = engine.execution_environment(env)
-    engine.run(
-        [
-            str(engine.python_path(env)),
-            "-m",
-            "autospan",
-            "console",
-            "--config",
-            str(path),
-            *_profile_options(profile_data),
-            *arguments,
-        ],
-        cwd=checkout,
-        env=process_env,
+    info = {
+        "project": context.state["plugin"],
+        "mode": "pinned",
+        "profile": profile,
+        "source_revisions": context.state["heads"],
+    }
+    engine.run_console(
+        root, env, checkout, path, [*_profile_options(profile_data), *arguments], info
     )
 
 
