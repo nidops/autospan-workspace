@@ -299,6 +299,48 @@ def test_artifact_root_requires_absolute_override(tmp_path, monkeypatch):
         engine.artifacts_root(tmp_path)
 
 
+def test_automatic_preflight_defers_required_gate_coverage_to_execution(tmp_path):
+    options = ["--hardware", "--require-gate", "hardware", "--require-gate=custom"]
+    command = engine._TestCommand(["autospan", "test", "--"], options, [])
+    collection = command.collection(tmp_path)
+    assert "--hardware" in collection
+    assert "--require-gate" not in collection
+    assert "--require-gate=custom" not in collection
+    assert command.arguments()[-4:] == options
+
+
+def test_auto_report_stores_selection_not_raw_command(tmp_path, monkeypatch):
+    cwd = tmp_path / "checkout"
+    cwd.mkdir()
+
+    def run_child(command, *, cwd, env, hidden, log):
+        pytest_html(Path(hidden))
+
+    monkeypatch.setattr(engine, "_run_report_child", run_child)
+    engine.run_pytest(
+        ["python", "-m", "pytest", "tests/test_live.py", "-k", "live", "--html=auto"],
+        cwd=cwd,
+        env={},
+        workspace_root=tmp_path,
+        run_info={
+            "project": "example",
+            "mode": "development",
+            "test_paths": ["tests/test_live.py"],
+            "environment_fingerprint": "env-key",
+            "source_dirty": {"example": True},
+        },
+    )
+    base = tmp_path / "artifacts/runs"
+    record = json.loads((base / (base / "latest.txt").read_text().strip() / "run.json").read_text())
+    assert record["mode"] == "development"
+    assert record["environment_fingerprint"] == "env-key"
+    assert record["source_dirty"] == {"example": True}
+    assert record["execution"]["markers"] is None
+    assert record["execution"]["keyword"] == "live"
+    assert record["execution"]["test_paths"] == ["tests/test_live.py"]
+    assert "raw_arguments" not in record
+
+
 def test_auto_hosted_report_keeps_bench_digest_and_linked_evidence(tmp_path, monkeypatch):
     checkout = tmp_path / "checkout"
     checkout.mkdir()

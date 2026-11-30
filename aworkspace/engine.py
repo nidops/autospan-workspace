@@ -747,6 +747,29 @@ def freeze(root: Path) -> Path:
     return dest
 
 
+def checkout_dirty(checkout: Path) -> bool:
+    return bool(
+        git(
+            checkout,
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+            output=True,
+        )
+    )
+
+
+def _workspace_run_info(root: Path, state: dict, projects: list[dict]) -> dict:
+    return {
+        "project": "workspace",
+        "mode": "editable",
+        "source_revisions": state["heads"],
+        "environment_fingerprint": state["env_key"],
+        "source_dirty": {p["name"]: checkout_dirty(checkout_path(root, p)) for p in projects},
+    }
+
+
 def run_tests(
     root: Path,
     custom: list[str],
@@ -758,7 +781,8 @@ def run_tests(
     env_dir = Path(state["env"])
     extra = options or []
     process_env = execution_environment(env_dir)
-    run_info = {"project": "workspace", "mode": "editable", "source_revisions": state["heads"]}
+    _, _, projects = load_selection(root)
+    run_info = {**_workspace_run_info(root, state, projects), "test_paths": list(custom)}
     if config is not None:
         bench = Path(config)
         if not bench.is_absolute():
@@ -783,7 +807,6 @@ def run_tests(
             run_info=run_info,
         )
         return
-    _, _, projects = load_selection(root)
     if custom:
         run_pytest(
             [str(python_path(env_dir)), "-m", "pytest", "--import-mode=importlib", *custom, *extra],
@@ -805,7 +828,7 @@ def run_tests(
             cwd=checkout_path(root, project),
             env=process_env,
             workspace_root=root,
-            run_info={**run_info, "project": project["name"]},
+            run_info={**run_info, "project": project["name"], "test_paths": list(project["tests"])},
         )
 
 
@@ -877,7 +900,19 @@ class _TestCommand:
     def collection(self, evidence: Path) -> list[str]:
         # Disable HTML output even when pytest-html is enabled by project addopts.
         flags = [] if self.collect_only else ["--collect-only"]
-        return self.arguments(
+        command = self
+        if self.host and not self.collect_only:
+            # Required gate coverage is an execution verdict. The automatic
+            # preflight only collects tests and cannot provide a passing case.
+            options = iter(self.options)
+            retained = []
+            for option in options:
+                if option == "--require-gate":
+                    next(options, None)
+                elif not option.startswith("--require-gate="):
+                    retained.append(option)
+            command = _TestCommand(self.host, retained, self.positional)
+        return command.arguments(
             *flags, "-p", "no:html", "-p", "pytest_html.plugin", "--html=", evidence=evidence
         )
 
@@ -907,9 +942,20 @@ def _run_test_report(
         if workspace_root is None:
             raise catalog.WorkspaceError("REPORT=auto requires a workspace root")
         config = _option_value(command.host, "--config")
-        context = _record_test_run(
-            workspace_root, run_info or {}, config=cwd / config if config else None
-        )
+        info = dict(run_info or {})
+        options = command.options
+        if not hosted and options[1:3] == ["-m", "pytest"]:
+            options = options[3:]
+        info["execution"] = {
+            "frontend": "autospan-pytest" if hosted else "pytest",
+            "test_paths": info.get("test_paths", []),
+            "keyword": _option_value(options, "-k") or _option_value(options, "--keyword"),
+            "markers": _option_value(options, "-m") or _option_value(options, "--markexpr"),
+            "requested_gates": [
+                flag for flag in ("hardware", "destructive") if "--" + flag in options
+            ],
+        }
+        context = _record_test_run(workspace_root, info, config=cwd / config if config else None)
     else:
         context = nullcontext((None, {}))
     with context as (directory, metadata):
@@ -931,6 +977,23 @@ def _run_test_report(
             )
 
 
+def _enabled_gates(evidence: Path) -> list[str] | None:
+    streams = list(evidence.glob("*/events.jsonl"))
+    if len(streams) == 1:
+        try:
+            with streams[0].open(encoding="utf-8") as events:
+                for line in events:
+                    event = json.loads(line)
+                    if event.get("name") == "gates_configured":
+                        enabled = event.get("attributes", {}).get("enabled")
+                        if isinstance(enabled, list) and all(isinstance(g, str) for g in enabled):
+                            return enabled
+                        break
+        except (OSError, ValueError, AttributeError):
+            pass
+    return None
+
+
 @contextmanager
 def _record_test_run(
     root: Path, info: dict[str, Any], *, config: Path | None
@@ -946,6 +1009,9 @@ def _record_test_run(
         "mode": info.get("mode", "pinned"),
         "profile": info.get("profile"),
         "source_revisions": info.get("source_revisions", {}),
+        "source_dirty": info.get("source_dirty", {}),
+        "environment_fingerprint": info.get("environment_fingerprint"),
+        "execution": info.get("execution", {}),
         "started_at": started.isoformat(),
         "status": "running",
         "report": "report.html",
@@ -971,6 +1037,9 @@ def _record_test_run(
         metadata["exit_code"] = 0
     finally:
         try:
+            enabled = _enabled_gates(directory / "evidence")
+            if enabled is not None:
+                metadata["execution"]["enabled_gates"] = enabled
             metadata["finished_at"] = datetime.now(UTC).isoformat()
             metadata["report_available"] = (directory / metadata["report"]).is_file()
             metadata["log_available"] = (directory / metadata["log"]).is_file()
@@ -1009,6 +1078,8 @@ def console_session(root: Path, info: dict[str, Any], *, config: Path) -> Iterat
         "mode": info.get("mode", "pinned"),
         "profile": info.get("profile"),
         "source_revisions": info.get("source_revisions", {}),
+        "source_dirty": info.get("source_dirty", {}),
+        "environment_fingerprint": info.get("environment_fingerprint"),
         "started_at": started.isoformat(),
         "status": "running",
         "evidence": "evidence",
@@ -1312,11 +1383,8 @@ def run_command(root: Path, arguments: list[str]) -> None:
 
 def workspace_console(root: Path, config: str, arguments: list[str]) -> None:
     state = _active_state(root)
-    info = {
-        "project": "workspace",
-        "mode": "editable",
-        "source_revisions": state["heads"],
-    }
+    _, _, projects = load_selection(root)
+    info = _workspace_run_info(root, state, projects)
     run_console(root, Path(state["env"]), root, root / config, arguments, info)
 
 

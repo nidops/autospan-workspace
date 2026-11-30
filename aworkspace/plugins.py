@@ -282,16 +282,7 @@ def _verify_checkout(
         if sha is not None:
             raise catalog.WorkspaceError(f"Checkout missing: {path}. Run bootstrap to clone it.")
         return
-    if engine.git(
-        root,
-        "-C",
-        str(path),
-        "status",
-        "--porcelain",
-        "--untracked-files=normal",
-        "--ignore-submodules=none",
-        output=True,
-    ):
+    if engine.checkout_dirty(path):
         raise catalog.WorkspaceError(f"Checkout is dirty: {path}. Commit or stash changes first.")
     if sha is not None:
         _require_head(path, sha)
@@ -731,6 +722,8 @@ def test(
         "mode": "pinned",
         "profile": profile,
         "source_revisions": state["heads"],
+        "environment_fingerprint": state["env_key"],
+        "source_dirty": dict.fromkeys(state["heads"], False),
     }
     if config is not None or profile_data.get("hardware") or "--hardware" in options:
         bench = config_path(
@@ -745,6 +738,7 @@ def test(
         # AutoSpan owns collection of installed scenario packages and validates
         # explicit selectors within those packages.
         selectors = paths or profile_data.get("tests", [])
+        run_info["test_paths"] = list(selectors)
         command = [
             str(engine.python_path(env)),
             "-m",
@@ -773,6 +767,7 @@ def test(
             catalog.validate_path(suite, checkout)
             if not (checkout / suite).exists():
                 raise catalog.WorkspaceError(f"Plugin test path missing: {checkout / suite}")
+    run_info["test_paths"] = list(suites)
     engine.run_pytest(
         [
             str(engine.python_path(env)),
@@ -861,6 +856,8 @@ def console(
         "mode": "pinned",
         "profile": profile,
         "source_revisions": context.state["heads"],
+        "source_dirty": dict.fromkeys(context.state["heads"], False),
+        "environment_fingerprint": context.state["env_key"],
     }
     engine.run_console(
         root, env, checkout, path, [*_profile_options(profile_data), *arguments], info
