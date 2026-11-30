@@ -31,7 +31,7 @@ def test_selected_profile_persists_and_can_be_cleared(tmp_path):
     assert plugins.selected_plugin(tmp_path) == "demo-plugin"
     assert plugins.selected_profile(tmp_path, "demo-plugin") == "lab"
     data = json.loads((tmp_path / ".generated/active-plugin.json").read_text())
-    assert data == {"plugin": "demo-plugin", "profile": "lab", "schema": 1}
+    assert data == {"plugin": "demo-plugin", "profile": "lab", "schema": 1, "mode": "pinned"}
     plugins.deselect_plugin(tmp_path)
     assert plugins.selected_plugin(tmp_path) is None
 

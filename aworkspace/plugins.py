@@ -16,6 +16,13 @@ from typing import Any
 from . import catalog, engine
 
 PLUGIN_STATE_SCHEMA = 2
+EXECUTION_MODES = frozenset({"pinned", "development"})
+
+
+def validate_mode(mode: str) -> str:
+    if not isinstance(mode, str) or mode not in EXECUTION_MODES:
+        raise catalog.WorkspaceError("Execution mode must be pinned or development")
+    return mode
 
 
 def read_catalog(root: Path) -> dict[str, Any]:
@@ -83,6 +90,7 @@ def read_selection(root: Path) -> dict[str, Any]:
     if not isinstance(value, dict) or value.get("schema") != 1 or "plugin" not in value:
         raise catalog.WorkspaceError(f"Invalid plugin selection: {path}")
     plugin = value["plugin"]
+    validate_mode(value.get("mode", "pinned"))
     if isinstance(plugin, str) and not catalog.NAME.fullmatch(plugin):
         raise catalog.WorkspaceError(f"Invalid plugin selection: {path}")
     if not isinstance(plugin, str) and (
@@ -165,18 +173,33 @@ def _plugin_checkout(root: Path, doc: dict[str, Any], plugin: str) -> Path:
     return root / "repos" / doc["repositories"][plugin].get("path", plugin)
 
 
-def select_config(root: Path, config: str) -> None:
-    """Bind a bench to the current selection or the global editable workspace."""
+def update_selection(root: Path, *, config: str | None = None, mode: str | None = None) -> None:
+    """Update bound values, preserving plugin, profile and other preferences."""
+    if config is None and mode is None:
+        raise catalog.WorkspaceError("No selection update requested")
+    if mode is not None:
+        validate_mode(mode)
     with engine.operation_lock(root):
         selection = read_selection(root) or {"schema": 1, "plugin": None, "profile": None}
+        if mode is not None and selection["plugin"] is None:
+            raise catalog.WorkspaceError("Select a plugin before binding an execution mode")
         checkout = None
         if selection["plugin"] is not None:
             doc = read_catalog(root)
             checkout = _plugin_checkout(root, doc, resolve_plugin(doc, selection["plugin"]))
-        config = str(_bench_path(root, checkout, config))
-        selection["config"] = config
+        if config is not None:
+            selection["config"] = str(_bench_path(root, checkout, config))
+        if mode is not None:
+            selection["mode"] = mode
         engine.atomic_json(root / ".generated" / "active-plugin.json", selection)
-    print(f"Selected bench configuration: {config}")
+    if config is not None:
+        print(f"Selected bench configuration: {selection['config']}")
+    if mode is not None:
+        print(f"Selected execution mode: {mode}")
+
+
+def select_config(root: Path, config: str) -> None:
+    update_selection(root, config=config)
 
 
 def select_plugin(
@@ -185,6 +208,7 @@ def select_plugin(
     *,
     profile: str | None = None,
     config: str | None = None,
+    mode: str | None = None,
 ) -> str:
     doc = read_catalog(root)
     if name is None:
@@ -204,15 +228,20 @@ def select_plugin(
         raise catalog.WorkspaceError(f"Invalid profile name: {profile!r}")
     with engine.operation_lock(root):
         _safe_directory(root, root / ".generated")
+        try:
+            previous = _matching_selection(doc, plugin, read_selection(root))
+        except catalog.WorkspaceError:
+            # Explicit reselection repairs a stale or malformed selection.
+            previous = {}
+        selected_mode = validate_mode(mode if mode is not None else previous.get("mode", "pinned"))
         if config is not None:
             config = str(_bench_path(root, _plugin_checkout(root, doc, plugin), config))
         else:
             try:
-                config = selected_config(root, plugin, profile)
+                config = bound_config(previous, profile)
             except catalog.WorkspaceError:
-                # Explicit reselection can repair a stale or malformed selection.
                 pass
-        selection = {"schema": 1, "plugin": plugin, "profile": profile}
+        selection = {"schema": 1, "plugin": plugin, "profile": profile, "mode": selected_mode}
         if config is not None:
             selection["config"] = config
         engine.atomic_json(
@@ -223,6 +252,15 @@ def select_plugin(
     if config is not None:
         print(f"Selected bench configuration: {config}")
     return plugin
+
+
+def execution_mode(root: Path, name: str, selection: dict | None = None) -> str:
+    """An explicit other-plugin command must not inherit the selected mode."""
+    doc = read_catalog(root)
+    plugin = resolve_plugin(doc, name)
+    current = read_selection(root) if selection is None else selection
+    matched = _matching_selection(doc, plugin, current)
+    return validate_mode(matched.get("mode", "pinned"))
 
 
 def deselect_plugin(root: Path) -> None:
@@ -587,6 +625,18 @@ class _RunContext:
     selection: dict
     tests: list[str]
 
+    def run_info(self) -> dict:
+        return {
+            "project": self.state["plugin"],
+            "mode": self.selection.get("mode", "pinned"),
+            "profile": self.profile,
+            "source_revisions": self.state["heads"],
+            "environment_fingerprint": self.state["env_key"],
+            "source_dirty": self.state.get(
+                "source_dirty", dict.fromkeys(self.state["heads"], False)
+            ),
+        }
+
     def scenario_profile(self) -> dict:
         profile = _profile(self.manifest, self.profile)
         if profile.get("scenario_packages", []) != self.state.get("scenario_packages", []):
@@ -647,6 +697,73 @@ def _ready(
     )
 
 
+def _development(
+    root: Path, name: str, profile: str | None = None, selection: dict | None = None
+) -> _RunContext:
+    """Use live checkout sources without Git modifications or pinned-state changes."""
+    doc = read_catalog(root)
+    plugin = resolve_plugin(doc, name)
+    selection = _matching_selection(
+        doc, plugin, read_selection(root) if selection is None else selection
+    )
+    effective_profile = profile if profile is not None else _saved_profile(selection)
+    sources = plugin_sources(doc, plugin)
+    checkouts = {source["name"]: engine.checkout_path(root, source) for source in sources}
+    with engine.operation_lock(root):
+        for component, checkout in checkouts.items():
+            _safe_directory(root, checkout)
+            if (checkout / ".git").is_symlink():
+                raise catalog.WorkspaceError(f"Symlink Git metadata is not allowed: {checkout}")
+            if not checkout.is_dir() or not (checkout / ".git").exists():
+                raise catalog.WorkspaceError(
+                    f"Development checkout {component} missing: {checkout}; prepare it once first"
+                )
+        engine.assert_safe_checkouts(root, sources, require_clean=False)
+        manifest = _load_manifest(checkouts[plugin])
+        sources = _effective_sources(sources, plugin, manifest)
+        profile_data = _profile(manifest, effective_profile)
+        extras = [checkouts[plugin] / path for path in profile_data.get("scenario_packages", [])]
+        heads = {component: engine.git_head(checkout) for component, checkout in checkouts.items()}
+        base = env_base(root, plugin) / "development"
+        _safe_directory(root, base)
+        key, env = engine.environment(
+            root,
+            sources,
+            {"AUTOSPAN_EDITABLE": True},
+            heads,
+            base=base,
+            extra_packages=extras or None,
+        )
+        engine.check_plugins(env, profile_data.get("plugins", []))
+    state = {
+        "plugin": plugin,
+        "profile": effective_profile,
+        "scenario_packages": profile_data.get("scenario_packages", []),
+        "heads": heads,
+        "source_dirty": {name: engine.checkout_dirty(path) for name, path in checkouts.items()},
+        "env_key": key,
+    }
+    return _RunContext(
+        env,
+        checkouts[plugin],
+        manifest,
+        state,
+        effective_profile,
+        selection,
+        sources[-1]["tests"],
+    )
+
+
+def _execution_context(
+    root: Path, name: str, profile: str | None, selection: dict | None
+) -> _RunContext:
+    if selection is None:
+        selection = read_selection(root)
+    mode = execution_mode(root, name, selection)
+    resolver = _development if mode == "development" else _ready
+    return resolver(root, name, profile, selection)
+
+
 def inspect(root: Path, name: str, *, profile: str | None = None) -> list[str]:
     try:
         _ready(root, name, profile)
@@ -672,6 +789,7 @@ def status(root: Path, name: str) -> None:
     state = _read_state(root, plugin)
     print(f"Plugin: {plugin}")
     print(f"Saved profile: {selected_profile(root, plugin) or '(default)'}")
+    print(f"Execution mode: {execution_mode(root, plugin)}")
     print(f"Prepared profile: {state.get('profile') or '(default)' if state else '(not prepared)'}")
     print(f"Environment: {state['env'] if state else '(not prepared)'}")
     if state:
@@ -703,7 +821,7 @@ def test(
     config: str | None = None,
     selection: dict | None = None,
 ) -> None:
-    context = _ready(root, name, profile, selection)
+    context = _execution_context(root, name, profile, selection)
     env, checkout, manifest = context.env, context.checkout, context.manifest
     profile, profile_data = context.profile, context.scenario_profile()
     if config is None:
@@ -714,17 +832,9 @@ def test(
         raise catalog.WorkspaceError(
             "Select and bootstrap a hardware profile, or pass CONFIG=bench.local.yaml"
         )
-    state = context.state
-    plugin = state["plugin"]
+    plugin = context.state["plugin"]
     process_env = engine.execution_environment(env)
-    run_info = {
-        "project": plugin,
-        "mode": "pinned",
-        "profile": profile,
-        "source_revisions": state["heads"],
-        "environment_fingerprint": state["env_key"],
-        "source_dirty": dict.fromkeys(state["heads"], False),
-    }
+    run_info = context.run_info()
     if config is not None or profile_data.get("hardware") or "--hardware" in options:
         bench = config_path(
             root,
@@ -787,7 +897,8 @@ def test(
 def exec_command(root: Path, name: str, arguments: list[str]) -> None:
     if not arguments:
         raise catalog.WorkspaceError("Pass a command after --")
-    env, checkout, _ = active(root, name)
+    context = _execution_context(root, name, None, None)
+    env, checkout = context.env, context.checkout
     process_env = engine.execution_environment(env)
     executable = shutil.which(arguments[0], path=process_env["PATH"])
     engine.run([executable or arguments[0], *arguments[1:]], cwd=checkout, env=process_env)
@@ -832,7 +943,7 @@ def console(
     profile: str | None = None,
     selection: dict | None = None,
 ) -> None:
-    context = _ready(root, name, profile, selection)
+    context = _execution_context(root, name, profile, selection)
     env, checkout, manifest = context.env, context.checkout, context.manifest
     profile, profile_data = context.profile, context.scenario_profile()
     if config is None:
@@ -851,14 +962,7 @@ def console(
         config,
         require_explicit="--hardware" in arguments,
     )
-    info = {
-        "project": context.state["plugin"],
-        "mode": "pinned",
-        "profile": profile,
-        "source_revisions": context.state["heads"],
-        "source_dirty": dict.fromkeys(context.state["heads"], False),
-        "environment_fingerprint": context.state["env_key"],
-    }
+    info = context.run_info()
     engine.run_console(
         root, env, checkout, path, [*_profile_options(profile_data), *arguments], info
     )

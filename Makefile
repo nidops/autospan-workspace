@@ -6,6 +6,8 @@ endif
 CONFIG ?=
 CONFIG_ARG = $(if $(strip $(CONFIG)),--config "$(CONFIG)")
 PLUGIN ?=
+MODE ?=
+MODE_ARG = $(if $(strip $(MODE)),--mode "$(MODE)")
 PROFILE ?=
 PROFILE_ARG = $(if $(strip $(PROFILE)),--profile "$(PROFILE)")
 PLUGIN_ARG = $(if $(strip $(PLUGIN)),--plugin "$(PLUGIN)")
@@ -68,7 +70,7 @@ console:
 	@$(PYTHON) scripts/ws.py console $(PLUGIN_ARG) $(PROFILE_ARG) $(CONFIG_ARG) -- $(CONSOLE_ARGS)
 
 plugins select: tools
-	@$(TOOLS_PY) scripts/ws.py $@ $(PLUGIN_ARG) $(if $(filter select,$@),$(PROFILE_ARG) $(CONFIG_ARG))
+	@$(TOOLS_PY) scripts/ws.py $@ $(PLUGIN_ARG) $(if $(filter select,$@),$(PROFILE_ARG) $(CONFIG_ARG) $(MODE_ARG))
 
 deselect: tools
 	@$(TOOLS_PY) scripts/ws.py deselect

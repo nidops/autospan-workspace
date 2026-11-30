@@ -55,6 +55,7 @@ Workspace maintenance
 
 Options
   PLUGIN=NAME                       Plugin name or short alias from the catalog
+  MODE=pinned|development           Bind source execution mode with make select
   CONFIG=path/to/bench.yaml         Save with select or override for one test/hw/console run
   PROFILE=NAME                      Save with select; override for test/hw/console
   CONSOLE_ARGS="--plain"            Additional AutoSpan console arguments
@@ -66,7 +67,8 @@ Options
   COMMAND="..."                     Command for make exec
 
 Development checkouts live in repos/<component>/.
-Selected plugins require clean checkouts at the prepared Git revisions.
+Pinned plugin runs require clean checkouts at prepared Git revisions.
+Use `make select MODE=development` once to permit live edits without commits.
 Use Git to switch revisions in existing checkouts, then rerun bootstrap.
 Per-plugin environments live in .envs/<plugin>/.
 Commands use an explicit CONFIG= first, then the bench bound to their selection,
@@ -131,6 +133,7 @@ def main(argv: list[str] | None = None) -> None:
             sub.add_argument("--plugin", default=None)
         if cmd == "select":
             sub.add_argument("--profile", default=None)
+            sub.add_argument("--mode", choices=("pinned", "development"), default=None)
             sub.add_argument(
                 "--config",
                 metavar="PATH",
@@ -164,11 +167,19 @@ def main(argv: list[str] | None = None) -> None:
         elif parsed.command == "plugins":
             plugins.show_plugins(ROOT)
         elif parsed.command == "select":
-            if parsed.plugin is None and parsed.profile is None and parsed.config is not None:
-                plugins.select_config(ROOT, parsed.config)
+            if (
+                parsed.plugin is None
+                and parsed.profile is None
+                and (parsed.config is not None or parsed.mode is not None)
+            ):
+                plugins.update_selection(ROOT, config=parsed.config, mode=parsed.mode)
             else:
                 plugins.select_plugin(
-                    ROOT, parsed.plugin, profile=parsed.profile, config=parsed.config
+                    ROOT,
+                    parsed.plugin,
+                    profile=parsed.profile,
+                    config=parsed.config,
+                    mode=parsed.mode,
                 )
         elif parsed.command == "deselect":
             plugins.deselect_plugin(ROOT)

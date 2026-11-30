@@ -516,7 +516,11 @@ def environment(
                 if suffix:
                     command.append(project["python"]["distribution"] + suffix)
         if checkouts is None:
-            command.extend(str(package) for package in extra_packages or [])
+            for package in extra_packages or []:
+                if flags.get("AUTOSPAN_EDITABLE", True):
+                    command.extend(["-e", str(package)])
+                else:
+                    command.append(str(package))
         else:
             packages.extend(extra_packages or [])
             command.extend(_pinned_wheels(root, env_dir, checkouts, heads, packages))

@@ -53,6 +53,14 @@ def test_console_runs_autospan_as_an_active_environment_module(
     assert calls == [(tmp_path, forwarded)]
 
 
+def test_selection_mode_requires_existing_plugin(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["select", "--mode", "development"])
+    assert exc.value.code == 1
+    assert "Select a plugin" in capsys.readouterr().err
+
+
 def test_global_console_without_config_fails_before_dispatch(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "ROOT", tmp_path)
     calls = []

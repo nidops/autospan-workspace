@@ -106,6 +106,22 @@ def test_discover_plugin_aliases_and_dependency_closure(lab):
         plugins.resolve_plugin(doc, "structwire")
 
 
+def test_execution_mode_persists_without_resetting_bindings(lab):
+    root, _, _ = lab
+    plugins.select_plugin(root, "ble", profile="fake")
+    assert plugins.execution_mode(root, "ble") == "pinned"
+    plugins.update_selection(root, mode="development", config="bench.local.yaml")
+    assert plugins.execution_mode(root, "ble") == "development"
+    assert plugins.execution_mode(root, "sample") == "pinned"
+    plugins.select_config(root, "another.local.yaml")
+    assert plugins.execution_mode(root, "ble") == "development"
+    plugins.update_selection(root, mode="pinned")
+    saved = plugins.read_selection(root)
+    assert saved["profile"] == "fake"
+    assert saved["config"].endswith("another.local.yaml")
+    assert saved["mode"] == "pinned"
+
+
 def test_plugin_catalog_can_mark_custom_name(lab):
     root, doc, _ = lab
     doc["repositories"]["autospan-ble"]["plugin"] = False
@@ -139,6 +155,42 @@ def test_plugin_bootstrap_keeps_all_repos_inside_workspace_and_separate_envs(lab
         ("autospan-sample", ["autospan", "autospan-sample"]),
     ]
     assert not (root.parent / "autospan").exists()
+
+
+def test_development_runs_accept_uncommitted_new_tests(lab, monkeypatch):
+    root, _, _ = lab
+    plugins.bootstrap(root, "ble")
+    checkout = root / "repos/autospan-ble"
+    head = engine.git_head(checkout)
+    (checkout / "tests/test_live.py").write_text("def test_live(): assert True\n")
+    (checkout / "README.md").write_text("uncommitted source change\n")
+    plugins.select_plugin(root, "ble", mode="development")
+    observed = []
+
+    def editable_environment(_root, sources, flags, heads, *, base=None, extra_packages=None, **kw):
+        assert flags["AUTOSPAN_EDITABLE"] is True
+        assert base == root / ".envs/autospan-ble/development"
+        observed.append(heads.copy())
+        env = base / ("d" * 20)
+        env.mkdir(parents=True, exist_ok=True)
+        return "d" * 20, env
+
+    monkeypatch.setattr(engine, "environment", editable_environment)
+    monkeypatch.setattr(engine, "check_plugins", lambda *a, **k: None)
+    calls = []
+    monkeypatch.setattr(engine, "run_pytest", lambda args, **kw: calls.append((args, kw)))
+    for _ in range(2):
+        plugins.test(root, "ble", ["tests/test_live.py"], ["-q"])
+    assert len(calls) == 2
+    for args, kw in calls:
+        assert "tests/test_live.py" in args
+        assert kw["run_info"]["source_dirty"]["autospan-ble"] is True
+        assert kw["run_info"]["mode"] == "development"
+    assert engine.git_head(checkout) == head
+    assert observed[0] == observed[1]
+    plugins.update_selection(root, mode="pinned")
+    with pytest.raises(catalog.WorkspaceError, match="dirty"):
+        plugins.test(root, "ble", [], [])
 
 
 def test_bootstrap_and_run_refuse_dirty_checkout_without_changing_files(lab):

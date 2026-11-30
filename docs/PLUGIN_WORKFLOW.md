@@ -42,6 +42,10 @@ the previously saved profile during selection, or running `deselect` clears it.
 Workspace validates profile names against the checked-out plugin metadata during
 preparation.
 
+Use `select --mode development` to run the selected plugin from editable
+checkouts. The binding follows the plugin across profile changes. An explicit
+command for another plugin uses pinned mode.
+
 `bootstrap --plugin PLUGIN_NAME` prepares the selected project:
 
 1. Validate the catalog and resolve the plugin plus its transitive `depends`.
@@ -182,7 +186,7 @@ A failed preflight records the collection exit code and stops execution.
 
 ## Execution boundaries
 
-Plugin commands require clean checkouts at the prepared commits. For uncommitted
+Pinned plugin commands require clean checkouts at the prepared commits. For uncommitted
 edits, use the [editable development workflow](ADVANCED_DEVELOPMENT.md). While a
 plugin run is active, keep the source checkouts at those commits.
 

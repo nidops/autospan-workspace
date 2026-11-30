@@ -241,8 +241,9 @@ def test_plugin_installs_pypi_companions_without_source_checkouts(tmp_path):
     scenarios.mkdir()
     (scenarios / "pyproject.toml").write_text(
         '[build-system]\nrequires=["setuptools>=77"]\nbuild-backend="setuptools.build_meta"\n'
-        '[project]\nname="sample-scenarios"\nversion="0.1.0"\n[tool.setuptools]\npy-modules=[]\n'
+        '[project]\nname="sample-scenarios"\nversion="0.1.0"\n[tool.setuptools]\npy-modules=["sample_scenario"]\n'
     )
+    (scenarios / "sample_scenario.py").write_text("value = 1\n")
     (origin / "autospan-workspace.yaml").write_text(
         yaml.safe_dump(
             {"schema": 1, "profiles": {"sample": {"scenario_packages": [scenarios.name]}}}
@@ -288,3 +289,19 @@ def test_plugin_installs_pypi_companions_without_source_checkouts(tmp_path):
         "for module in (autospan, structwire))"
     )
     engine.run([str(engine.python_path(Path(state["env"]))), "-I", "-c", script], cwd=root)
+
+    plugins.update_selection(root, mode="development")
+    checkout = root / "repos/autospan-pypi-probe"
+    for value in (1, 200):
+        (checkout / scenarios.name / "sample_scenario.py").write_text(f"value = {value}\n")
+        plugins.exec_command(
+            root,
+            "pypi-probe",
+            [
+                "python",
+                "-I",
+                "-c",
+                f"import sample_scenario; assert sample_scenario.value == {value}",
+            ],
+        )
+    assert plugins._read_state(root, "autospan-pypi-probe") == state

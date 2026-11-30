@@ -51,8 +51,10 @@ current selection. `bootstrap` prepares the plugin environment, including the
 profile's separately packaged scenario projects. Routine `make hw-list`,
 `make hw`, `make test` and `make console` reuse the saved context. For a one-run
 override, pass `CONFIG=other.local.yaml` to the command you want to run.
-Plugin commands require clean checkouts at the prepared commits. Use Git to
-change the checked-out revisions.
+Pinned plugin commands require clean checkouts at the prepared commits.
+Bind `MODE=development` with `make select` to use live editable sources in
+separate development environments without committing each test change.
+Use Git to change the checked-out revisions.
 Pip resolves Python dependencies from the plugin's package metadata. Catalog
 `depends` entries select additional source repositories to include in that environment.
 
