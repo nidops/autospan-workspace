@@ -104,6 +104,8 @@ the console. Select and bootstrap again when changing scenario package sets.
 at the workspace root. Each run has a self-contained `report.html`, live
 test output in `run.log` and a `run.json` record with the outcome and source
 revisions. If a log write fails, `run.json` records the error in `log_error`.
+Run directories use a compact UTC timestamp and random ID. To shorten paths on
+Windows, set `AUTOSPAN_ARTIFACTS_ROOT` to an absolute path such as `C:\as-artifacts`.
 Hosted runs keep finalized AutoSpan evidence alongside the HTML. Hardware
 runs include the initial collection in `collection/` and its output in `run.log`.
 `artifacts/runs/latest.txt` names the most recently published run, including

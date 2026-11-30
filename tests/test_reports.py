@@ -263,6 +263,7 @@ def test_auto_reports_keep_previous_runs_and_log_failed_runs(tmp_path, monkeypat
     failed = base / latest.read_text().strip()
 
     assert passed != failed
+    assert re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{8}", passed.name)
     assert (passed / "report.html").is_file()
     for directory, status, exit_code in [(passed, "passed", 0), (failed, "failed", 3)]:
         metadata = json.loads((directory / "run.json").read_text())
@@ -275,6 +276,27 @@ def test_auto_reports_keep_previous_runs_and_log_failed_runs(tmp_path, monkeypat
     engine.run_pytest([*args, "0", "--html=auto", "--collect-only"], **context)
     assert latest.read_text().strip() == failed.name
     assert set(base.iterdir()) == {passed, failed, latest}
+
+
+def test_short_artifact_root_override(tmp_path, monkeypatch):
+    workspace = tmp_path / "deep" / "nested" / "workspace"
+    workspace.mkdir(parents=True)
+    short_root = tmp_path / "out"
+    monkeypatch.setenv("AUTOSPAN_ARTIFACTS_ROOT", str(short_root))
+    with engine._record_test_run(workspace, {"project": "long-project-name"}, config=None) as (
+        run,
+        metadata,
+    ):
+        assert run.is_relative_to(short_root / "runs")
+        assert metadata["project"] == "long-project-name"
+    assert (short_root / "runs" / "latest.txt").is_file()
+    assert not (workspace / "artifacts").exists()
+
+
+def test_artifact_root_requires_absolute_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOSPAN_ARTIFACTS_ROOT", "relative/path")
+    with pytest.raises(catalog.WorkspaceError, match="absolute"):
+        engine.artifacts_root(tmp_path)
 
 
 def test_auto_hosted_report_keeps_bench_digest_and_linked_evidence(tmp_path, monkeypatch):

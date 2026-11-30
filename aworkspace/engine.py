@@ -31,6 +31,17 @@ def python_path(env: Path) -> Path:
     return env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
+def artifacts_root(root: Path) -> Path:
+    """Use a short absolute output root when configured, otherwise the Workspace root."""
+    override = os.environ.get("AUTOSPAN_ARTIFACTS_ROOT")
+    if not override:
+        return root.absolute() / "artifacts"
+    candidate = Path(os.path.expandvars(override)).expanduser()
+    if not candidate.is_absolute():
+        raise catalog.WorkspaceError("AUTOSPAN_ARTIFACTS_ROOT must be an absolute path")
+    return candidate
+
+
 def run(
     args: list[str], *, cwd: Path, output: bool = False, env: dict[str, str] | None = None
 ) -> str:
@@ -882,7 +893,7 @@ def _run_test_report(
 ) -> None:
     command = _TestCommand.parse(args, hosted)
     destination = _option_value(command.options, "--html")
-    artifacts = (workspace_root or cwd).absolute() / "artifacts"
+    artifacts = artifacts_root(workspace_root or cwd)
     if command.collect_only or (command.hardware and not destination):
         print("Collecting selected scenarios (no hardware acquisition)", flush=True)
         run(command.collection(artifacts / "collections"), cwd=cwd, env=env)
@@ -925,10 +936,9 @@ def _record_test_run(
     root: Path, info: dict[str, Any], *, config: Path | None
 ) -> Iterator[tuple[Path, dict[str, Any]]]:
     project = info.get("project", "workspace")
-    label = re.sub(r"[^a-z0-9._-]+", "-", project.lower()).strip(".-")[:48] or "workspace"
     started = datetime.now(UTC)
-    base = root.resolve() / "artifacts" / "runs"
-    directory = base / f"{started:%Y%m%dT%H%M%S%fZ}-{label}-{uuid4().hex[:12]}"
+    base = artifacts_root(root) / "runs"
+    directory = base / f"{started:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
     directory.mkdir(parents=True)
     metadata = {
         "schema": 1,
